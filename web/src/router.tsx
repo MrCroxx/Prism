@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   createRootRoute,
@@ -10,27 +10,39 @@ import {
 import { Activity, Loader2, LogOut, Settings, Users } from "lucide-react";
 import { api } from "@/api/client";
 import type { JobRecord } from "@/api/types";
+import { JobRow } from "@/components/JobRow";
 import { PrismLogo } from "@/components/PrismLogo";
-import { AdminPage, JobRow } from "@/pages/AdminPage";
 import { AuthPage } from "@/pages/AuthPage";
 import { HomePage, type BrowseMode, type SortKey } from "@/pages/HomePage";
-import { WatchPage } from "@/pages/WatchPage";
+
+const WatchPage = lazy(() =>
+  import("@/pages/WatchPage").then((m) => ({ default: m.WatchPage }))
+);
+const AdminPage = lazy(() =>
+  import("@/pages/AdminPage").then((m) => ({ default: m.AdminPage }))
+);
+
+function RouteFallback() {
+  return <div className="py-16 text-center text-sm text-zinc-500">Loading...</div>;
+}
 
 function AppShell() {
   const qc = useQueryClient();
   const [showSwitchLogin, setShowSwitchLogin] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
 
-  const authStatus = useQuery({
-    queryKey: ["auth-status"],
-    queryFn: api.authStatus,
-    retry: false,
-  });
-
+  // Call `/auth/me` immediately to eliminate the serial auth-status -> me waterfall.
+  // Only query `/auth/status` when unauthenticated to check whether first-time setup is needed.
   const meQuery = useQuery({
     queryKey: ["me"],
     queryFn: api.me,
-    enabled: authStatus.data?.needs_setup === false,
+    retry: false,
+  });
+
+  const authStatus = useQuery({
+    queryKey: ["auth-status"],
+    queryFn: api.authStatus,
+    enabled: meQuery.isError,
     retry: false,
   });
 
@@ -67,24 +79,16 @@ function AppShell() {
     return () => es.close();
   }, [meQuery.data, qc]);
 
-  if (authStatus.isLoading) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-zinc-950 text-sm text-zinc-500">
-        Connecting...
-      </div>
-    );
-  }
-
-  if (authStatus.data?.needs_setup) {
-    return <AuthPage needsSetup={true} />;
-  }
-
-  if (meQuery.isLoading) {
+  if (meQuery.isLoading || (meQuery.isError && authStatus.isLoading)) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-zinc-950 text-sm text-zinc-500">
         Loading...
       </div>
     );
+  }
+
+  if (meQuery.isError && authStatus.data?.needs_setup) {
+    return <AuthPage needsSetup={true} />;
   }
 
   const user = meQuery.data;
@@ -272,7 +276,11 @@ const watchRoute = createRoute({
   path: "/watch/$itemId",
   component: function WatchRouteComponent() {
     const { itemId } = watchRoute.useParams();
-    return <WatchPage itemId={itemId} />;
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <WatchPage itemId={itemId} />
+      </Suspense>
+    );
   },
 });
 
@@ -280,7 +288,11 @@ const adminRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/admin",
   component: function AdminRouteComponent() {
-    return <AdminPage />;
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <AdminPage />
+      </Suspense>
+    );
   },
 });
 

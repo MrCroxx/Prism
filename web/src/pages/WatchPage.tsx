@@ -10,7 +10,7 @@ import {
   Search,
   Sparkles,
 } from "lucide-react";
-import { api, formatBytes, formatDuration, resolutionLabel } from "@/api/client";
+import { api } from "@/api/client";
 import type { MetadataCandidate, User } from "@/api/types";
 import { PrismPlayer } from "@/components/PrismPlayer";
 
@@ -78,9 +78,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
   }
 
   const detail = query.data;
-  const { summary, streams, subtitles, candidates } = detail;
-  const audioStreams = streams.filter((s) => s.codec_type === "audio");
-  const res = resolutionLabel(summary.width, summary.height);
+  const { summary, candidates } = detail;
 
   const runManualSearch = async () => {
     if (!searchQ.trim()) return;
@@ -93,24 +91,8 @@ export function WatchPage({ itemId }: { itemId: string }) {
     }
   };
 
-  const specs = [
-    ...(summary.version_tags ?? []),
-    res,
-    summary.video_codec?.toUpperCase(),
-    summary.hdr_format,
-    summary.duration_ms ? formatDuration(summary.duration_ms) : null,
-    formatBytes(summary.file_size),
-  ].filter(Boolean);
-
-  const rawPath = [
-    summary.library_name ? `[${summary.library_name}]` : null,
-    summary.rel_path || summary.file_name,
-  ]
-    .filter(Boolean)
-    .join(" ");
-
   return (
-    <div className="space-y-5">
+    <div className="space-y-3 sm:space-y-4">
       <div className="flex items-center justify-between gap-3">
         <Link
           to="/"
@@ -333,34 +315,13 @@ export function WatchPage({ itemId }: { itemId: string }) {
         </div>
       )}
 
-      <div className="space-y-2">
-        <div className="space-y-0.5">
-          <div className="flex flex-wrap items-baseline gap-2">
-            <h1 className="text-lg font-semibold text-white">{summary.display_title}</h1>
-            {summary.year && <span className="text-sm text-zinc-500">{summary.year}</span>}
-            {summary.version_note && (
-              <span className="rounded-md bg-indigo-500/15 px-2 py-0.5 text-xs font-medium text-indigo-300">
-                {summary.version_note}
-              </span>
-            )}
-          </div>
-          {summary.original_title && (
-            <div className="text-sm text-zinc-400">{summary.original_title}</div>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
-          {specs.map((s, i) => (
-            <span key={i}>{s}</span>
-          ))}
-          {audioStreams.length > 0 && <span>{audioStreams.length} audio</span>}
-          {subtitles.length > 0 && <span>{subtitles.length} sub</span>}
-        </div>
-
-        <div className="break-all font-mono text-[11px] text-zinc-500">{rawPath}</div>
-
-        {detail.overview && (
-          <p className="max-w-3xl pt-1 text-sm leading-relaxed text-zinc-400">{detail.overview}</p>
+      <div className="flex flex-wrap items-baseline gap-2 pt-0.5">
+        <h1 className="text-base font-medium text-zinc-100 sm:text-lg">{summary.display_title}</h1>
+        {summary.year && <span className="text-xs text-zinc-500 sm:text-sm">{summary.year}</span>}
+        {summary.version_note && (
+          <span className="rounded-md bg-indigo-500/15 px-2 py-0.5 text-xs font-medium text-indigo-300">
+            {summary.version_note}
+          </span>
         )}
       </div>
     </div>

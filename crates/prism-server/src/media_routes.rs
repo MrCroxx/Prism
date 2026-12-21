@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -26,6 +26,7 @@ use crate::auth::{AdminUser, AuthUser};
 use crate::error::{ApiError, ApiResult};
 use crate::jobs::JobKind;
 use crate::state::AppState;
+use crate::stream::serve_file_with_range;
 
 pub fn media_router() -> Router<AppState> {
     Router::new()
@@ -145,14 +146,12 @@ async fn serve_hls_file(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
     Path((session_id, file_name)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> ApiResult<Response> {
     let target = state
         .transcoder
         .get_session_file(&session_id, &user.id, &file_name)
         .await?;
-    let bytes = tokio::fs::read(&target)
-        .await
-        .map_err(|_| ApiError(PrismError::NotFound("HLS segment unavailable".to_string())))?;
 
     let content_type = if file_name.ends_with(".m3u8") {
         "application/vnd.apple.mpegurl"
@@ -169,6 +168,15 @@ async fn serve_hls_file(
     } else {
         "private, max-age=3600"
     };
+
+    // Binary HLS assets (init.mp4 / .m4s) support full HTTP Byte-Range for iOS Safari native HLS
+    if !file_name.ends_with(".m3u8") {
+        return serve_file_with_range(&target, &headers, content_type, cache_ctrl).await;
+    }
+
+    let bytes = tokio::fs::read(&target)
+        .await
+        .map_err(|_| ApiError(PrismError::NotFound("HLS segment unavailable".to_string())))?;
 
     let mut resp = bytes.into_response();
     resp.headers_mut()

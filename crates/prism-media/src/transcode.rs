@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use prism_core::{PrismError, Result};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::decision::PlaybackDecision;
@@ -83,7 +84,7 @@ impl TranscodeManager {
             "starting on-demand CMAF HLS ffmpeg session"
         );
 
-        let child = Command::new("ffmpeg")
+        let mut child = Command::new("ffmpeg")
             .args(&args)
             .current_dir(&work_dir)
             .stdin(Stdio::null())
@@ -92,6 +93,25 @@ impl TranscodeManager {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| PrismError::Internal(format!("failed to spawn ffmpeg: {e}")))?;
+
+        // CRITICAL: Drain stderr asynchronously so ffmpeg never deadlocks on a full 64KB OS pipe buffer,
+        // while keeping the last few lines for actionable error diagnostics if ffmpeg exits early.
+        let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail_buf = stderr_tail.clone();
+            let sid = session_id.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    debug!(session_id = %sid, ffmpeg = %line, "ffmpeg stderr");
+                    let mut buf = tail_buf.lock().await;
+                    if buf.len() >= 12 {
+                        buf.remove(0);
+                    }
+                    buf.push(line);
+                }
+            });
+        }
 
         {
             let mut map = self.sessions.lock().await;
@@ -155,10 +175,17 @@ impl TranscodeManager {
                 }
             };
             if let Some(code) = exited_err {
+                // Brief grace period for stderr reader task to finish flushing final lines
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let tail = stderr_tail.lock().await.join(" | ");
+                warn!(session_id = %session_id, code = ?code, stderr = %tail, "ffmpeg exited early");
                 self.stop_session(&session_id).await;
-                return Err(PrismError::Internal(format!(
-                    "ffmpeg transcode exited early with status {code:?}"
-                )));
+                let detail = if tail.is_empty() {
+                    format!("ffmpeg transcode exited early with status {code:?}")
+                } else {
+                    format!("ffmpeg exited ({code:?}): {tail}")
+                };
+                return Err(PrismError::Internal(detail));
             }
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
@@ -326,6 +353,8 @@ fn build_ffmpeg_hls_args(
                     vf_parts.push(
                         "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p".into(),
                     );
+                } else if decision.target_video_codec != "hevc" {
+                    vf_parts.push("format=yuv420p".into());
                 }
                 if let Some(h) = decision.target_height {
                     vf_parts.push(format!("scale=-2:{h}"));
@@ -385,8 +414,14 @@ fn build_ffmpeg_hls_args(
                 }
             }
             HwBackend::VideoToolbox => {
+                if decision.target_video_codec != "hevc" {
+                    vf_parts.push("format=yuv420p".into());
+                }
                 if let Some(h) = decision.target_height {
-                    args.extend(["-vf".into(), format!("scale=-2:{h}")]);
+                    vf_parts.push(format!("scale=-2:{h}"));
+                }
+                if !vf_parts.is_empty() {
+                    args.extend(["-vf".into(), vf_parts.join(",")]);
                 }
                 let enc = if decision.target_video_codec == "hevc" {
                     "hevc_videotoolbox"
@@ -463,7 +498,11 @@ fn build_ffmpeg_hls_args(
     }
 
     // CMAF fMP4 HLS output (native to both Safari ManagedMediaSource and Chrome/Firefox hls.js)
+    // `temp_file` writes segments/playlists atomically so clients never read half-written files.
+    // `avoid_negative_ts make_zero` keeps PTS/DTS monotonic after fast `-ss` remux seeks.
     args.extend([
+        "-avoid_negative_ts".into(),
+        "make_zero".into(),
         "-f".into(),
         "hls".into(),
         "-hls_time".into(),
@@ -477,7 +516,7 @@ fn build_ffmpeg_hls_args(
         "-hls_fmp4_init_filename".into(),
         "init.mp4".into(),
         "-hls_flags".into(),
-        "independent_segments".into(),
+        "independent_segments+temp_file".into(),
         "-hls_segment_filename".into(),
         segment_pattern.to_string_lossy().to_string(),
         playlist_path.to_string_lossy().to_string(),

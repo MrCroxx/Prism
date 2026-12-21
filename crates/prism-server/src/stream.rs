@@ -17,6 +17,16 @@ use crate::error::{ApiError, ApiResult};
 /// Serves a media file with full HTTP Byte-Range (`206 Partial Content` + `Accept-Ranges: bytes`)
 /// compliance — required by Safari and mobile browsers for seeking and Direct Play.
 pub async fn serve_media_file(path: &Path, headers: &HeaderMap) -> ApiResult<Response> {
+    serve_file_with_range(path, headers, guess_media_mime(path), "private, no-transform").await
+}
+
+/// Serves an arbitrary file (e.g. HLS fMP4 init/segment or direct media) with full HTTP Byte-Range support.
+pub async fn serve_file_with_range(
+    path: &Path,
+    headers: &HeaderMap,
+    mime: &'static str,
+    cache_control: &'static str,
+) -> ApiResult<Response> {
     let mut file = File::open(path).await.map_err(|e| {
         ApiError(PrismError::NotFound(format!(
             "media file unavailable: {e}"
@@ -28,8 +38,6 @@ pub async fn serve_media_file(path: &Path, headers: &HeaderMap) -> ApiResult<Res
         .map_err(|e| ApiError(PrismError::Io(e)))?
         .len();
 
-    let mime = guess_media_mime(path);
-
     if let Some(range_header) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
         if let Some((start, end)) = parse_byte_range(range_header, file_size) {
             let chunk_len = end - start + 1;
@@ -37,7 +45,7 @@ pub async fn serve_media_file(path: &Path, headers: &HeaderMap) -> ApiResult<Res
                 .await
                 .map_err(|e| ApiError(PrismError::Io(e)))?;
 
-            let stream = ReaderStream::with_capacity(file.take(chunk_len), 64 * 1024);
+            let stream = ReaderStream::with_capacity(file.take(chunk_len), 256 * 1024);
             let mut resp = Response::new(Body::from_stream(stream));
             *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
             let h = resp.headers_mut();
@@ -51,7 +59,7 @@ pub async fn serve_media_file(path: &Path, headers: &HeaderMap) -> ApiResult<Res
                 CONTENT_RANGE,
                 HeaderValue::from_str(&format!("bytes {start}-{end}/{file_size}")).unwrap(),
             );
-            h.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-transform"));
+            h.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
             return Ok(resp);
         } else {
             let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
@@ -63,7 +71,7 @@ pub async fn serve_media_file(path: &Path, headers: &HeaderMap) -> ApiResult<Res
         }
     }
 
-    let stream = ReaderStream::with_capacity(file, 64 * 1024);
+    let stream = ReaderStream::with_capacity(file, 256 * 1024);
     let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = StatusCode::OK;
     let h = resp.headers_mut();
@@ -73,7 +81,7 @@ pub async fn serve_media_file(path: &Path, headers: &HeaderMap) -> ApiResult<Res
         CONTENT_LENGTH,
         HeaderValue::from_str(&file_size.to_string()).unwrap(),
     );
-    h.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-transform"));
+    h.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
     Ok(resp)
 }
 
