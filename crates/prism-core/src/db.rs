@@ -11,9 +11,10 @@ use uuid::Uuid;
 
 use crate::models::{
     Breadcrumb, BrowseResponse, ChapterInfo, FolderEntry, FolderOverrideInfo, FolderTreeNode,
-    Library, LibraryKind, MediaItemDetail, MediaItemSummary, MediaStreamInfo, MetaStatus,
-    MetadataCandidate, SubtitleTrack, UpsertMediaItem, UpsertSubtitleTrack, User, UserRole,
-    UserWithHash, WatchProgress,
+    GroupItemsResponse, GroupMembershipsResponse, Library, LibraryKind, MediaGroup,
+    MediaItemDetail, MediaItemSummary, MediaStreamInfo, MetaStatus, MetadataCandidate,
+    SubtitleTrack, UpsertMediaItem, UpsertSubtitleTrack, User, UserRole, UserWithHash,
+    WatchProgress,
 };
 use crate::naming::{
     eq_normalized, extract_hdr_hint, parse_display_title, parse_media_name,
@@ -623,15 +624,25 @@ impl Database {
         mode: &str,
         filter_q: Option<&str>,
         sort: &str,
+        category: &str,
     ) -> Result<BrowseResponse> {
-        self.browse_unified(user, Some(library_id), rel_dir, mode, filter_q, sort)
-            .await
+        self.browse_unified(
+            user,
+            Some(library_id),
+            rel_dir,
+            mode,
+            filter_q,
+            sort,
+            category,
+        )
+        .await
     }
 
     /// Unified browsing across ALL authorized libraries (when `library_id` is `None`)
     /// or scoped to a single source library (when `library_id` is `Some`), supporting
     /// Smart 1-file folder unwrapping, nested directory browsing, recursive flattening,
-    /// and `recent` (newest file `mtime_secs` first) sorting.
+    /// `uncategorized` filtering, and `recent` (newest file `mtime_secs` first) sorting.
+    #[allow(clippy::too_many_arguments)]
     pub async fn browse_unified(
         &self,
         user: &User,
@@ -640,6 +651,7 @@ impl Database {
         mode: &str,
         filter_q: Option<&str>,
         sort: &str,
+        category: &str,
     ) -> Result<BrowseResponse> {
         let library = if let Some(lib_id) = library_id {
             if !self.user_can_access_library(user, lib_id).await? {
@@ -677,6 +689,40 @@ impl Database {
         };
 
         let folder_overrides = self.load_folder_overrides(library_id).await?;
+        let only_uncategorized = category == "uncategorized";
+        let (categorized_items, categorized_folders): (HashSet<String>, Vec<(String, String)>) =
+            if only_uncategorized {
+                let item_ids: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT gi.media_item_id
+                     FROM media_group_items gi
+                     INNER JOIN media_groups g ON g.id = gi.group_id
+                     WHERE g.user_id = ?",
+                )
+                .bind(&user.id)
+                .fetch_all(&self.pool)
+                .await?;
+
+                let folder_rows = sqlx::query(
+                    "SELECT DISTINCT gf.library_id, gf.folder_path
+                     FROM media_group_folders gf
+                     INNER JOIN media_groups g ON g.id = gf.group_id
+                     WHERE g.user_id = ?",
+                )
+                .bind(&user.id)
+                .fetch_all(&self.pool)
+                .await?;
+
+                let mut folder_list = Vec::with_capacity(folder_rows.len());
+                for r in folder_rows {
+                    folder_list.push((
+                        r.try_get::<String, _>("library_id")?,
+                        r.try_get::<String, _>("folder_path")?,
+                    ));
+                }
+                (item_ids.into_iter().collect(), folder_list)
+            } else {
+                (HashSet::new(), Vec::new())
+            };
 
         let rows = if let Some(lib_id) = library_id {
             let sql = format!(
@@ -779,6 +825,22 @@ impl Database {
                 || item.dir_path.starts_with(&prefix);
             if !in_subtree {
                 continue;
+            }
+
+            if only_uncategorized {
+                if categorized_items.contains(&item.id) {
+                    continue;
+                }
+                let in_categorized_folder = categorized_folders.iter().any(|(lib, fpath)| {
+                    item.library_id == *lib
+                        && (item.dir_path == *fpath
+                            || (item.dir_path.len() > fpath.len()
+                                && item.dir_path.starts_with(fpath.as_str())
+                                && item.dir_path.as_bytes()[fpath.len()] == b'/'))
+                });
+                if in_categorized_folder {
+                    continue;
+                }
             }
 
             if let Some(ref q) = q_lower {
@@ -1763,6 +1825,892 @@ impl Database {
         Ok((row.try_get("source_path")?, row.try_get("thumb_key")?))
     }
 
+    pub async fn get_item_download_info_for_user(
+        &self,
+        user: &User,
+        item_id: &str,
+    ) -> Result<(String, String)> {
+        let row = sqlx::query(
+            "SELECT library_id, source_path, file_name FROM media_items WHERE id = ?",
+        )
+        .bind(item_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| PrismError::NotFound("media item not found".to_string()))?;
+
+        let library_id: String = row.try_get("library_id")?;
+        if !self.user_can_access_library(user, &library_id).await? {
+            return Err(PrismError::NotFound("media item not found".to_string()));
+        }
+
+        Ok((row.try_get("source_path")?, row.try_get("file_name")?))
+    }
+
+    // ---------------- Per-User Media Groups (Collections) ----------------
+
+    pub async fn list_groups_for_user(&self, user: &User) -> Result<Vec<MediaGroup>> {
+        let rows = if user.role == UserRole::Admin {
+            sqlx::query(
+                "SELECT g.id, g.name, g.description, g.created_at, g.updated_at,
+                        (
+                            (SELECT COUNT(*) FROM media_group_items gi
+                             INNER JOIN media_items m ON m.id = gi.media_item_id
+                             WHERE gi.group_id = g.id)
+                            +
+                            (SELECT COUNT(*) FROM media_group_folders gf
+                             WHERE gf.group_id = g.id
+                               AND EXISTS (
+                                   SELECT 1 FROM media_items m
+                                   WHERE m.library_id = gf.library_id
+                                     AND (m.dir_path = gf.folder_path OR m.dir_path LIKE gf.folder_path || '/%')
+                               ))
+                        ) AS item_count,
+                        COALESCE(
+                            (SELECT gi.media_item_id FROM media_group_items gi
+                             INNER JOIN media_items m ON m.id = gi.media_item_id
+                             WHERE gi.group_id = g.id
+                             ORDER BY (CASE WHEN m.poster_key IS NOT NULL OR m.thumb_key IS NOT NULL THEN 0 ELSE 1 END) ASC,
+                                      gi.added_at DESC
+                             LIMIT 1),
+                            (SELECT m.id FROM media_group_folders gf
+                             INNER JOIN media_items m
+                               ON m.library_id = gf.library_id
+                              AND (m.dir_path = gf.folder_path OR m.dir_path LIKE gf.folder_path || '/%')
+                             WHERE gf.group_id = g.id
+                             ORDER BY (CASE WHEN m.poster_key IS NOT NULL OR m.thumb_key IS NOT NULL THEN 0 ELSE 1 END) ASC,
+                                      gf.added_at DESC
+                             LIMIT 1)
+                        ) AS cover_item_id
+                 FROM media_groups g
+                 WHERE g.user_id = ?
+                 ORDER BY g.updated_at DESC, g.name COLLATE NOCASE ASC",
+            )
+            .bind(&user.id)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT g.id, g.name, g.description, g.created_at, g.updated_at,
+                        (
+                            (SELECT COUNT(*) FROM media_group_items gi
+                             INNER JOIN media_items m ON m.id = gi.media_item_id
+                             INNER JOIN user_library_access a ON a.library_id = m.library_id AND a.user_id = g.user_id
+                             WHERE gi.group_id = g.id)
+                            +
+                            (SELECT COUNT(*) FROM media_group_folders gf
+                             INNER JOIN user_library_access a ON a.library_id = gf.library_id AND a.user_id = g.user_id
+                             WHERE gf.group_id = g.id
+                               AND EXISTS (
+                                   SELECT 1 FROM media_items m
+                                   WHERE m.library_id = gf.library_id
+                                     AND (m.dir_path = gf.folder_path OR m.dir_path LIKE gf.folder_path || '/%')
+                               ))
+                        ) AS item_count,
+                        COALESCE(
+                            (SELECT gi.media_item_id FROM media_group_items gi
+                             INNER JOIN media_items m ON m.id = gi.media_item_id
+                             INNER JOIN user_library_access a ON a.library_id = m.library_id AND a.user_id = g.user_id
+                             WHERE gi.group_id = g.id
+                             ORDER BY (CASE WHEN m.poster_key IS NOT NULL OR m.thumb_key IS NOT NULL THEN 0 ELSE 1 END) ASC,
+                                      gi.added_at DESC
+                             LIMIT 1),
+                            (SELECT m.id FROM media_group_folders gf
+                             INNER JOIN user_library_access a ON a.library_id = gf.library_id AND a.user_id = g.user_id
+                             INNER JOIN media_items m
+                               ON m.library_id = gf.library_id
+                              AND (m.dir_path = gf.folder_path OR m.dir_path LIKE gf.folder_path || '/%')
+                             WHERE gf.group_id = g.id
+                             ORDER BY (CASE WHEN m.poster_key IS NOT NULL OR m.thumb_key IS NOT NULL THEN 0 ELSE 1 END) ASC,
+                                      gf.added_at DESC
+                             LIMIT 1)
+                        ) AS cover_item_id
+                 FROM media_groups g
+                 WHERE g.user_id = ?
+                 ORDER BY g.updated_at DESC, g.name COLLATE NOCASE ASC",
+            )
+            .bind(&user.id)
+            .fetch_all(&self.pool)
+            .await?
+        };
+
+        rows.into_iter().map(Self::row_to_group).collect()
+    }
+
+    pub async fn get_group_for_user(
+        &self,
+        user: &User,
+        group_id: &str,
+    ) -> Result<Option<MediaGroup>> {
+        let row = if user.role == UserRole::Admin {
+            sqlx::query(
+                "SELECT g.id, g.name, g.description, g.created_at, g.updated_at,
+                        (
+                            (SELECT COUNT(*) FROM media_group_items gi
+                             INNER JOIN media_items m ON m.id = gi.media_item_id
+                             WHERE gi.group_id = g.id)
+                            +
+                            (SELECT COUNT(*) FROM media_group_folders gf
+                             WHERE gf.group_id = g.id
+                               AND EXISTS (
+                                   SELECT 1 FROM media_items m
+                                   WHERE m.library_id = gf.library_id
+                                     AND (m.dir_path = gf.folder_path OR m.dir_path LIKE gf.folder_path || '/%')
+                               ))
+                        ) AS item_count,
+                        COALESCE(
+                            (SELECT gi.media_item_id FROM media_group_items gi
+                             INNER JOIN media_items m ON m.id = gi.media_item_id
+                             WHERE gi.group_id = g.id
+                             ORDER BY (CASE WHEN m.poster_key IS NOT NULL OR m.thumb_key IS NOT NULL THEN 0 ELSE 1 END) ASC,
+                                      gi.added_at DESC
+                             LIMIT 1),
+                            (SELECT m.id FROM media_group_folders gf
+                             INNER JOIN media_items m
+                               ON m.library_id = gf.library_id
+                              AND (m.dir_path = gf.folder_path OR m.dir_path LIKE gf.folder_path || '/%')
+                             WHERE gf.group_id = g.id
+                             ORDER BY (CASE WHEN m.poster_key IS NOT NULL OR m.thumb_key IS NOT NULL THEN 0 ELSE 1 END) ASC,
+                                      gf.added_at DESC
+                             LIMIT 1)
+                        ) AS cover_item_id
+                 FROM media_groups g
+                 WHERE g.id = ? AND g.user_id = ?",
+            )
+            .bind(group_id)
+            .bind(&user.id)
+            .fetch_optional(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT g.id, g.name, g.description, g.created_at, g.updated_at,
+                        (
+                            (SELECT COUNT(*) FROM media_group_items gi
+                             INNER JOIN media_items m ON m.id = gi.media_item_id
+                             INNER JOIN user_library_access a ON a.library_id = m.library_id AND a.user_id = g.user_id
+                             WHERE gi.group_id = g.id)
+                            +
+                            (SELECT COUNT(*) FROM media_group_folders gf
+                             INNER JOIN user_library_access a ON a.library_id = gf.library_id AND a.user_id = g.user_id
+                             WHERE gf.group_id = g.id
+                               AND EXISTS (
+                                   SELECT 1 FROM media_items m
+                                   WHERE m.library_id = gf.library_id
+                                     AND (m.dir_path = gf.folder_path OR m.dir_path LIKE gf.folder_path || '/%')
+                               ))
+                        ) AS item_count,
+                        COALESCE(
+                            (SELECT gi.media_item_id FROM media_group_items gi
+                             INNER JOIN media_items m ON m.id = gi.media_item_id
+                             INNER JOIN user_library_access a ON a.library_id = m.library_id AND a.user_id = g.user_id
+                             WHERE gi.group_id = g.id
+                             ORDER BY (CASE WHEN m.poster_key IS NOT NULL OR m.thumb_key IS NOT NULL THEN 0 ELSE 1 END) ASC,
+                                      gi.added_at DESC
+                             LIMIT 1),
+                            (SELECT m.id FROM media_group_folders gf
+                             INNER JOIN user_library_access a ON a.library_id = gf.library_id AND a.user_id = g.user_id
+                             INNER JOIN media_items m
+                               ON m.library_id = gf.library_id
+                              AND (m.dir_path = gf.folder_path OR m.dir_path LIKE gf.folder_path || '/%')
+                             WHERE gf.group_id = g.id
+                             ORDER BY (CASE WHEN m.poster_key IS NOT NULL OR m.thumb_key IS NOT NULL THEN 0 ELSE 1 END) ASC,
+                                      gf.added_at DESC
+                             LIMIT 1)
+                        ) AS cover_item_id
+                 FROM media_groups g
+                 WHERE g.id = ? AND g.user_id = ?",
+            )
+            .bind(group_id)
+            .bind(&user.id)
+            .fetch_optional(&self.pool)
+            .await?
+        };
+
+        row.map(Self::row_to_group).transpose()
+    }
+
+    pub async fn create_group(
+        &self,
+        user: &User,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<MediaGroup> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(PrismError::BadRequest(
+                "group name cannot be empty".to_string(),
+            ));
+        }
+        if trimmed.chars().count() > 100 {
+            return Err(PrismError::BadRequest(
+                "group name cannot exceed 100 characters".to_string(),
+            ));
+        }
+        let desc = description
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+
+        let res = sqlx::query(
+            "INSERT INTO media_groups (id, user_id, name, description, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&user.id)
+        .bind(trimmed)
+        .bind(desc)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await;
+
+        if let Err(e) = res {
+            if let sqlx::Error::Database(ref db_err) = e {
+                if db_err.is_unique_violation() {
+                    return Err(PrismError::Conflict(format!(
+                        "group '{trimmed}' already exists"
+                    )));
+                }
+            }
+            return Err(e.into());
+        }
+
+        self.get_group_for_user(user, &id)
+            .await?
+            .ok_or_else(|| PrismError::Internal("newly created group not found".to_string()))
+    }
+
+    pub async fn update_group(
+        &self,
+        user: &User,
+        group_id: &str,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<MediaGroup> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(PrismError::BadRequest(
+                "group name cannot be empty".to_string(),
+            ));
+        }
+        if trimmed.chars().count() > 100 {
+            return Err(PrismError::BadRequest(
+                "group name cannot exceed 100 characters".to_string(),
+            ));
+        }
+        let desc = description
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let now = Utc::now().to_rfc3339();
+
+        let res = sqlx::query(
+            "UPDATE media_groups SET name = ?, description = ?, updated_at = ?
+             WHERE id = ? AND user_id = ?",
+        )
+        .bind(trimmed)
+        .bind(desc)
+        .bind(&now)
+        .bind(group_id)
+        .bind(&user.id)
+        .execute(&self.pool)
+        .await;
+
+        match res {
+            Ok(done) => {
+                if done.rows_affected() == 0 {
+                    return Err(PrismError::NotFound("group not found".to_string()));
+                }
+            }
+            Err(e) => {
+                if let sqlx::Error::Database(ref db_err) = e {
+                    if db_err.is_unique_violation() {
+                        return Err(PrismError::Conflict(format!(
+                            "group '{trimmed}' already exists"
+                        )));
+                    }
+                }
+                return Err(e.into());
+            }
+        }
+
+        self.get_group_for_user(user, group_id)
+            .await?
+            .ok_or_else(|| PrismError::NotFound("group not found".to_string()))
+    }
+
+    pub async fn delete_group(&self, user: &User, group_id: &str) -> Result<()> {
+        let res = sqlx::query("DELETE FROM media_groups WHERE id = ? AND user_id = ?")
+            .bind(group_id)
+            .bind(&user.id)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(PrismError::NotFound("group not found".to_string()));
+        }
+        Ok(())
+    }
+
+    pub async fn list_group_items(
+        &self,
+        user: &User,
+        group_id: &str,
+        filter_q: Option<&str>,
+        sort: &str,
+    ) -> Result<GroupItemsResponse> {
+        let group = self
+            .get_group_for_user(user, group_id)
+            .await?
+            .ok_or_else(|| PrismError::NotFound("group not found".to_string()))?;
+
+        let order_clause = match sort {
+            "recent" => "gi.added_at DESC, m.file_name COLLATE NOCASE ASC",
+            "size" => "m.file_size DESC, m.file_name COLLATE NOCASE ASC",
+            "duration" => "COALESCE(m.duration_ms, 0) DESC, m.file_name COLLATE NOCASE ASC",
+            _ => "m.display_title COLLATE NOCASE ASC, m.file_name COLLATE NOCASE ASC",
+        };
+
+        let rows = if user.role == UserRole::Admin {
+            let sql = format!(
+                "SELECT m.id, m.library_id, l.name AS library_name, m.rel_path, m.dir_path, m.file_name, m.is_bluray,
+                        m.file_size, m.duration_ms, m.width, m.height, m.video_codec, m.audio_codec,
+                        m.hdr_format, m.container, m.meta_status, m.display_title, m.original_title,
+                        m.custom_title, m.custom_original_title, m.version_note,
+                        m.year, m.thumb_key, m.poster_key,
+                        p.position_ms AS p_pos, p.duration_ms AS p_dur, p.completed AS p_completed,
+                        p.subtitle_offset_ms AS p_sub_offset, p.preferred_audio_track AS p_audio,
+                        p.preferred_sub_id AS p_sub, p.updated_at AS p_updated
+                 FROM media_group_items gi
+                 INNER JOIN media_items m ON m.id = gi.media_item_id
+                 INNER JOIN libraries l ON l.id = m.library_id
+                 LEFT JOIN user_progress p ON p.media_item_id = m.id AND p.user_id = ?
+                 WHERE gi.group_id = ?
+                 ORDER BY {order_clause}"
+            );
+            sqlx::query(&sql)
+                .bind(&user.id)
+                .bind(group_id)
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            let sql = format!(
+                "SELECT m.id, m.library_id, l.name AS library_name, m.rel_path, m.dir_path, m.file_name, m.is_bluray,
+                        m.file_size, m.duration_ms, m.width, m.height, m.video_codec, m.audio_codec,
+                        m.hdr_format, m.container, m.meta_status, m.display_title, m.original_title,
+                        m.custom_title, m.custom_original_title, m.version_note,
+                        m.year, m.thumb_key, m.poster_key,
+                        p.position_ms AS p_pos, p.duration_ms AS p_dur, p.completed AS p_completed,
+                        p.subtitle_offset_ms AS p_sub_offset, p.preferred_audio_track AS p_audio,
+                        p.preferred_sub_id AS p_sub, p.updated_at AS p_updated
+                 FROM media_group_items gi
+                 INNER JOIN media_items m ON m.id = gi.media_item_id
+                 INNER JOIN libraries l ON l.id = m.library_id
+                 INNER JOIN user_library_access a ON a.library_id = m.library_id AND a.user_id = ?
+                 LEFT JOIN user_progress p ON p.media_item_id = m.id AND p.user_id = ?
+                 WHERE gi.group_id = ?
+                 ORDER BY {order_clause}"
+            );
+            sqlx::query(&sql)
+                .bind(&user.id)
+                .bind(&user.id)
+                .bind(group_id)
+                .fetch_all(&self.pool)
+                .await?
+        };
+
+        let q_lower = filter_q
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut items = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let item = Self::row_to_item_summary(row)?;
+            if let Some(ref q) = q_lower {
+                let matches = item.display_title.to_lowercase().contains(q)
+                    || item
+                        .original_title
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(q))
+                        .unwrap_or(false)
+                    || item
+                        .version_note
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(q))
+                        .unwrap_or(false)
+                    || item
+                        .version_tags
+                        .iter()
+                        .any(|t| t.to_lowercase().contains(q))
+                    || item.file_name.to_lowercase().contains(q)
+                    || item.rel_path.to_lowercase().contains(q);
+                if !matches {
+                    continue;
+                }
+            }
+            items.push(item);
+        }
+
+        if sort == "name" {
+            items.sort_by(|a, b| {
+                a.display_title
+                    .to_lowercase()
+                    .cmp(&b.display_title.to_lowercase())
+            });
+        }
+
+        // Load folder-level entries in this group (preserving them as FolderCard entries)
+        let folder_entries_rows = if user.role == UserRole::Admin {
+            sqlx::query(
+                "SELECT gf.library_id, l.name AS library_name, gf.folder_path, gf.added_at
+                 FROM media_group_folders gf
+                 INNER JOIN libraries l ON l.id = gf.library_id
+                 WHERE gf.group_id = ?
+                 ORDER BY gf.added_at DESC",
+            )
+            .bind(group_id)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT gf.library_id, l.name AS library_name, gf.folder_path, gf.added_at
+                 FROM media_group_folders gf
+                 INNER JOIN libraries l ON l.id = gf.library_id
+                 INNER JOIN user_library_access a ON a.library_id = gf.library_id AND a.user_id = ?
+                 WHERE gf.group_id = ?
+                 ORDER BY gf.added_at DESC",
+            )
+            .bind(&user.id)
+            .bind(group_id)
+            .fetch_all(&self.pool)
+            .await?
+        };
+
+        let folder_overrides = self.load_folder_overrides(None).await?;
+        let mut folders_with_sort: Vec<(FolderEntry, String, i64, i64)> = Vec::new();
+
+        for gf in folder_entries_rows {
+            let lib_id: String = gf.try_get("library_id")?;
+            let lib_name: Option<String> = gf.try_get("library_name").ok();
+            let folder_path: String = gf.try_get("folder_path")?;
+            let added_at: String = gf.try_get("added_at")?;
+            let prefix_like = format!("{folder_path}/%");
+
+            let child_rows = sqlx::query(
+                "SELECT id, dir_path, file_name, is_bluray, file_size, duration_ms,
+                        width, height, video_codec, hdr_format, year, thumb_key, poster_key
+                 FROM media_items
+                 WHERE library_id = ? AND (dir_path = ? OR dir_path LIKE ?)
+                 ORDER BY mtime_secs DESC, file_name COLLATE NOCASE ASC",
+            )
+            .bind(&lib_id)
+            .bind(&folder_path)
+            .bind(&prefix_like)
+            .fetch_all(&self.pool)
+            .await?;
+
+            if child_rows.is_empty() {
+                continue;
+            }
+
+            let mut item_count = 0i64;
+            let mut total_size = 0i64;
+            let mut max_duration = 0i64;
+            let mut max_width: Option<i32> = None;
+            let mut max_height: Option<i32> = None;
+            let mut video_codec: Option<String> = None;
+            let mut hdr_format: Option<String> = None;
+            let mut year: Option<i32> = None;
+            let mut is_bluray = false;
+            let mut subfolders: HashSet<String> = HashSet::new();
+            let mut cover_item_id: Option<String> = None;
+
+            let sub_prefix = format!("{folder_path}/");
+            for cr in &child_rows {
+                item_count += 1;
+                let fs: i64 = cr.try_get("file_size")?;
+                total_size += fs;
+                let dur: Option<i64> = cr.try_get("duration_ms")?;
+                max_duration = max_duration.max(dur.unwrap_or(0));
+                let w: Option<i32> = cr.try_get("width")?;
+                let h: Option<i32> = cr.try_get("height")?;
+                if let (Some(w), Some(h)) = (w, h) {
+                    if max_height.map(|mh| h > mh).unwrap_or(true) {
+                        max_width = Some(w);
+                        max_height = Some(h);
+                    }
+                }
+                if video_codec.is_none() {
+                    video_codec = cr.try_get("video_codec")?;
+                }
+                if let Some(hdr) = cr.try_get::<Option<String>, _>("hdr_format")? {
+                    hdr_format = merge_hdr_label(hdr_format.as_deref(), &hdr);
+                }
+                if year.is_none() {
+                    year = cr.try_get("year")?;
+                }
+                if cr.try_get::<i64, _>("is_bluray")? != 0 {
+                    is_bluray = true;
+                }
+                let child_dir: String = cr.try_get("dir_path")?;
+                if let Some(rest) = child_dir.strip_prefix(&sub_prefix) {
+                    if let Some(sub) = rest.split('/').next() {
+                        if !sub.is_empty() {
+                            subfolders.insert(sub.to_lowercase());
+                        }
+                    }
+                }
+                let has_art = cr.try_get::<Option<String>, _>("poster_key")?.is_some()
+                    || cr.try_get::<Option<String>, _>("thumb_key")?.is_some();
+                if cover_item_id.is_none() && has_art {
+                    cover_item_id = Some(cr.try_get("id")?);
+                }
+            }
+
+            let leaf_name = folder_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&folder_path)
+                .to_string();
+            let parsed = parse_media_name(&leaf_name);
+            let ov = folder_overrides.get(&(lib_id.clone(), folder_path.clone()));
+            let display_name = ov
+                .and_then(|o| o.custom_title.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(parsed.display_title);
+            let original_name = ov
+                .and_then(|o| o.custom_original_title.clone())
+                .filter(|s| !s.is_empty())
+                .or(parsed.secondary_title)
+                .filter(|s| !eq_normalized(&display_name, s));
+            let version_note = ov.and_then(|o| o.version_note.clone());
+
+            if let Some(ref q) = q_lower {
+                let matches = display_name.to_lowercase().contains(q)
+                    || original_name
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(q))
+                        .unwrap_or(false)
+                    || version_note
+                        .as_deref()
+                        .map(|s| s.to_lowercase().contains(q))
+                        .unwrap_or(false)
+                    || parsed
+                        .version_tags
+                        .iter()
+                        .any(|t| t.to_lowercase().contains(q))
+                    || folder_path.to_lowercase().contains(q);
+                if !matches {
+                    continue;
+                }
+            }
+
+            let hdr_hint = extract_hdr_hint(&leaf_name);
+            let effective_hdr = match (hdr_hint, hdr_format) {
+                (Some(h), _) if h.contains('+') => Some(h),
+                (Some(h), Some(p)) => merge_hdr_label(Some(&p), &h),
+                (Some(h), None) => Some(h),
+                (None, p) => p,
+            };
+
+            folders_with_sort.push((
+                FolderEntry {
+                    library_id: lib_id,
+                    library_name: lib_name,
+                    name: leaf_name,
+                    display_name,
+                    original_name,
+                    custom_title: ov.and_then(|o| o.custom_title.clone()),
+                    custom_original_title: ov.and_then(|o| o.custom_original_title.clone()),
+                    version_note,
+                    version_tags: parsed.version_tags,
+                    year: parsed.year.or(year),
+                    total_size,
+                    width: max_width,
+                    height: max_height,
+                    video_codec,
+                    hdr_format: effective_hdr,
+                    is_bluray,
+                    path: folder_path,
+                    item_count,
+                    subfolder_count: subfolders.len() as i64,
+                    cover_item_id,
+                    single_item: None,
+                },
+                added_at,
+                total_size,
+                max_duration,
+            ));
+        }
+
+        match sort {
+            "size" => folders_with_sort.sort_by(|a, b| b.2.cmp(&a.2)),
+            "duration" => folders_with_sort.sort_by(|a, b| b.3.cmp(&a.3)),
+            "name" => folders_with_sort.sort_by(|a, b| {
+                a.0.display_name
+                    .to_lowercase()
+                    .cmp(&b.0.display_name.to_lowercase())
+            }),
+            _ => folders_with_sort.sort_by(|a, b| b.1.cmp(&a.1)),
+        }
+
+        let folders = folders_with_sort.into_iter().map(|(f, _, _, _)| f).collect();
+
+        Ok(GroupItemsResponse {
+            group,
+            folders,
+            items,
+        })
+    }
+
+    pub async fn add_items_to_group(
+        &self,
+        user: &User,
+        group_id: &str,
+        item_ids: &[String],
+    ) -> Result<MediaGroup> {
+        // Verify group ownership
+        let _ = self
+            .get_group_for_user(user, group_id)
+            .await?
+            .ok_or_else(|| PrismError::NotFound("group not found".to_string()))?;
+
+        // Verify ACL for every item before mutating
+        for item_id in item_ids {
+            let _ = self.get_item_source_path_for_user(user, item_id).await?;
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        for item_id in item_ids {
+            sqlx::query(
+                "INSERT OR IGNORE INTO media_group_items (group_id, media_item_id, added_at)
+                 VALUES (?, ?, ?)",
+            )
+            .bind(group_id)
+            .bind(item_id)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("UPDATE media_groups SET updated_at = ? WHERE id = ? AND user_id = ?")
+            .bind(&now)
+            .bind(group_id)
+            .bind(&user.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        self.get_group_for_user(user, group_id)
+            .await?
+            .ok_or_else(|| PrismError::NotFound("group not found".to_string()))
+    }
+
+    pub async fn add_folder_to_group(
+        &self,
+        user: &User,
+        group_id: &str,
+        library_id: &str,
+        folder_path: &str,
+    ) -> Result<MediaGroup> {
+        let _ = self
+            .get_group_for_user(user, group_id)
+            .await?
+            .ok_or_else(|| PrismError::NotFound("group not found".to_string()))?;
+
+        if !self.user_can_access_library(user, library_id).await? {
+            return Err(PrismError::Forbidden(
+                "no access to this library".to_string(),
+            ));
+        }
+
+        let norm = normalize_rel_dir(folder_path);
+        if norm.is_empty() {
+            return Err(PrismError::BadRequest(
+                "folder_path cannot be empty".to_string(),
+            ));
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO media_group_folders (group_id, library_id, folder_path, added_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(group_id)
+        .bind(library_id)
+        .bind(&norm)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE media_groups SET updated_at = ? WHERE id = ? AND user_id = ?")
+            .bind(&now)
+            .bind(group_id)
+            .bind(&user.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        self.get_group_for_user(user, group_id)
+            .await?
+            .ok_or_else(|| PrismError::NotFound("group not found".to_string()))
+    }
+
+    pub async fn remove_folder_from_group(
+        &self,
+        user: &User,
+        group_id: &str,
+        library_id: &str,
+        folder_path: &str,
+    ) -> Result<()> {
+        let _ = self
+            .get_group_for_user(user, group_id)
+            .await?
+            .ok_or_else(|| PrismError::NotFound("group not found".to_string()))?;
+
+        let norm = normalize_rel_dir(folder_path);
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "DELETE FROM media_group_folders
+             WHERE group_id = ? AND library_id = ? AND folder_path = ?",
+        )
+        .bind(group_id)
+        .bind(library_id)
+        .bind(&norm)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("UPDATE media_groups SET updated_at = ? WHERE id = ? AND user_id = ?")
+            .bind(&now)
+            .bind(group_id)
+            .bind(&user.id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_folder_group_ids(
+        &self,
+        user: &User,
+        library_id: &str,
+        folder_path: &str,
+    ) -> Result<Vec<String>> {
+        if !self.user_can_access_library(user, library_id).await? {
+            return Err(PrismError::Forbidden(
+                "no access to this library".to_string(),
+            ));
+        }
+        let norm = normalize_rel_dir(folder_path);
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT gf.group_id
+             FROM media_group_folders gf
+             INNER JOIN media_groups g ON g.id = gf.group_id
+             WHERE g.user_id = ? AND gf.library_id = ? AND gf.folder_path = ?",
+        )
+        .bind(&user.id)
+        .bind(library_id)
+        .bind(&norm)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids)
+    }
+
+    pub async fn remove_item_from_group(
+        &self,
+        user: &User,
+        group_id: &str,
+        item_id: &str,
+    ) -> Result<()> {
+        let _ = self
+            .get_group_for_user(user, group_id)
+            .await?
+            .ok_or_else(|| PrismError::NotFound("group not found".to_string()))?;
+
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("DELETE FROM media_group_items WHERE group_id = ? AND media_item_id = ?")
+            .bind(group_id)
+            .bind(item_id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("UPDATE media_groups SET updated_at = ? WHERE id = ? AND user_id = ?")
+            .bind(&now)
+            .bind(group_id)
+            .bind(&user.id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_item_group_ids(&self, user: &User, item_id: &str) -> Result<Vec<String>> {
+        let _ = self.get_item_source_path_for_user(user, item_id).await?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT gi.group_id
+             FROM media_group_items gi
+             INNER JOIN media_groups g ON g.id = gi.group_id
+             WHERE g.user_id = ? AND gi.media_item_id = ?",
+        )
+        .bind(&user.id)
+        .bind(item_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids)
+    }
+
+    pub async fn get_user_group_memberships(
+        &self,
+        user: &User,
+    ) -> Result<GroupMembershipsResponse> {
+        let item_rows = sqlx::query(
+            "SELECT gi.media_item_id, gi.group_id
+             FROM media_group_items gi
+             INNER JOIN media_groups g ON g.id = gi.group_id
+             WHERE g.user_id = ?",
+        )
+        .bind(&user.id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut items: HashMap<String, Vec<String>> = HashMap::new();
+        for row in item_rows {
+            let item_id: String = row.try_get("media_item_id")?;
+            let group_id: String = row.try_get("group_id")?;
+            items.entry(item_id).or_default().push(group_id);
+        }
+
+        let folder_rows = sqlx::query(
+            "SELECT gf.library_id, gf.folder_path, gf.group_id
+             FROM media_group_folders gf
+             INNER JOIN media_groups g ON g.id = gf.group_id
+             WHERE g.user_id = ?",
+        )
+        .bind(&user.id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut folders: HashMap<String, Vec<String>> = HashMap::new();
+        for row in folder_rows {
+            let lib_id: String = row.try_get("library_id")?;
+            let folder_path: String = row.try_get("folder_path")?;
+            let group_id: String = row.try_get("group_id")?;
+            folders
+                .entry(format!("{lib_id}:{folder_path}"))
+                .or_default()
+                .push(group_id);
+        }
+
+        Ok(GroupMembershipsResponse { items, folders })
+    }
+
+    fn row_to_group(row: sqlx::sqlite::SqliteRow) -> Result<MediaGroup> {
+        Ok(MediaGroup {
+            id: row.try_get("id")?,
+            name: row.try_get("name")?,
+            description: row.try_get("description")?,
+            item_count: row.try_get("item_count")?,
+            cover_item_id: row.try_get("cover_item_id")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
+
     // ---------------- Per-User Progress & Continue Watching ----------------
 
     pub async fn save_watch_progress(
@@ -1819,6 +2767,22 @@ impl Database {
             preferred_sub_id,
             updated_at: now,
         })
+    }
+
+    pub async fn clear_watch_progress(&self, user: &User, item_id: &str) -> Result<()> {
+        let _ = self.get_item_source_path_for_user(user, item_id).await?;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE user_progress
+             SET position_ms = 0, completed = 0, updated_at = ?
+             WHERE user_id = ? AND media_item_id = ?",
+        )
+        .bind(&now)
+        .bind(&user.id)
+        .bind(item_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn list_continue_watching(
@@ -2145,7 +3109,10 @@ mod tests {
             .unwrap();
 
         // Alice must NOT be able to browse lib_b, fetch item_b, or find it via search
-        assert!(db.browse_library(&alice, &lib_b.id, "", "smart", None, "name").await.is_err());
+        assert!(db
+            .browse_library(&alice, &lib_b.id, "", "smart", None, "name", "all")
+            .await
+            .is_err());
         assert!(db.get_item_detail_for_user(&alice, &item_b).await.is_err());
         assert!(db.search_items(&alice, "Secret", 10).await.unwrap().is_empty());
 
@@ -2168,6 +3135,129 @@ mod tests {
         assert_eq!(detail.summary.original_title.as_deref(), Some("Secret Movie"));
         assert_eq!(detail.summary.version_note.as_deref(), Some("Director's Cut"));
         assert_eq!(db.search_items(&bob, "Director", 10).await.unwrap().len(), 1);
+
+        // Per-user media groups with strict isolation
+        let bob_group = db
+            .create_group(&bob, "Favorites", Some("Top picks"))
+            .await
+            .unwrap();
+        assert_eq!(bob_group.name, "Favorites");
+        assert_eq!(bob_group.item_count, 0);
+
+        // Duplicate group name for same user conflicts; different user can reuse the same name
+        assert!(db.create_group(&bob, "favorites", None).await.is_err());
+        let alice_group = db.create_group(&alice, "Favorites", None).await.unwrap();
+
+        // Bob adds item_b to his group; Alice cannot add item_b (no library access) or see Bob's group
+        let updated = db
+            .add_items_to_group(&bob, &bob_group.id, std::slice::from_ref(&item_b))
+            .await
+            .unwrap();
+        assert_eq!(updated.item_count, 1);
+        assert_eq!(updated.cover_item_id.as_deref(), Some(item_b.as_str()));
+        assert!(db
+            .add_items_to_group(&alice, &alice_group.id, std::slice::from_ref(&item_b))
+            .await
+            .is_err());
+        assert!(db
+            .list_group_items(&alice, &bob_group.id, None, "recent")
+            .await
+            .is_err());
+
+        let bob_items = db
+            .list_group_items(&bob, &bob_group.id, Some("Director"), "recent")
+            .await
+            .unwrap();
+        assert_eq!(bob_items.items.len(), 1);
+        assert_eq!(bob_items.items[0].id, item_b);
+
+        let memberships = db.get_user_group_memberships(&bob).await.unwrap();
+        assert_eq!(memberships.items.get(&item_b).unwrap(), &vec![bob_group.id.clone()]);
+
+        // Uncategorized filter excludes grouped items
+        let uncat = db
+            .browse_unified(&bob, None, "", "smart", None, "recent", "uncategorized")
+            .await
+            .unwrap();
+        assert!(uncat.items.is_empty());
+
+        db.remove_item_from_group(&bob, &bob_group.id, &item_b)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_group_for_user(&bob, &bob_group.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .item_count,
+            0
+        );
+
+        // Folder-level grouping: adding a folder keeps it as 1 folder entry (not flattened files)
+        for ep in ["EP01.mkv", "EP02.mkv"] {
+            db.upsert_media_item(
+                &UpsertMediaItem {
+                    library_id: lib_b.id.clone(),
+                    rel_path: format!("AnimeSeries/{ep}"),
+                    dir_path: "AnimeSeries".into(),
+                    file_name: ep.into(),
+                    source_path: format!("/media/private/AnimeSeries/{ep}"),
+                    is_bluray: false,
+                    file_size: 2048,
+                    quick_hash: format!("hash_{ep}"),
+                    mtime_secs: 2,
+                    duration_ms: Some(1_440_000),
+                    width: Some(1920),
+                    height: Some(1080),
+                    video_codec: Some("hevc".into()),
+                    audio_codec: Some("flac".into()),
+                    hdr_format: None,
+                    container: Some("matroska".into()),
+                    bitrate: Some(10_000_000),
+                    streams: vec![],
+                    chapters: vec![],
+                    display_title: ep.into(),
+                    original_title: None,
+                    year: Some(2025),
+                    thumb_key: None,
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        }
+        let with_folder = db
+            .add_folder_to_group(&bob, &bob_group.id, &lib_b.id, "AnimeSeries")
+            .await
+            .unwrap();
+        assert_eq!(with_folder.item_count, 1);
+
+        let group_view = db
+            .list_group_items(&bob, &bob_group.id, None, "recent")
+            .await
+            .unwrap();
+        assert_eq!(group_view.folders.len(), 1);
+        assert_eq!(group_view.folders[0].path, "AnimeSeries");
+        assert_eq!(group_view.folders[0].item_count, 2);
+        assert!(group_view.items.is_empty());
+
+        // Uncategorized filter hides items inside grouped folders while keeping ungrouped items
+        let uncat2 = db
+            .browse_unified(&bob, None, "", "smart", None, "recent", "uncategorized")
+            .await
+            .unwrap();
+        assert!(uncat2.folders.is_empty());
+        assert_eq!(uncat2.items.len(), 1);
+        assert_eq!(uncat2.items[0].id, item_b);
+
+        db.remove_folder_from_group(&bob, &bob_group.id, &lib_b.id, "AnimeSeries")
+            .await
+            .unwrap();
+        assert!(db
+            .get_folder_group_ids(&bob, &lib_b.id, "AnimeSeries")
+            .await
+            .unwrap()
+            .is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

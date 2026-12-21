@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -340,4 +342,28 @@ pub struct JobRecord {
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MediaGroup {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub item_count: i64,
+    pub cover_item_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GroupItemsResponse {
+    pub group: MediaGroup,
+    pub folders: Vec<FolderEntry>,
+    pub items: Vec<MediaItemSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GroupMembershipsResponse {
+    pub items: HashMap<String, Vec<String>>,
+    pub folders: HashMap<String, Vec<String>>,
 }

@@ -71,6 +71,8 @@ function AppShell() {
           void qc.invalidateQueries({ queryKey: ["libraries"] });
           void qc.invalidateQueries({ queryKey: ["browse"] });
           void qc.invalidateQueries({ queryKey: ["folder-tree"] });
+          void qc.invalidateQueries({ queryKey: ["groups"] });
+          void qc.invalidateQueries({ queryKey: ["group-items"] });
         }
       } catch {
         // ignore malformed event
@@ -112,7 +114,7 @@ function AppShell() {
         <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-4">
           <Link
             to="/"
-            search={{ source: "", path: "", mode: "smart", sort: "recent", page: 1 }}
+            search={{ source: "", group: "", path: "", mode: "smart", sort: "recent", page: 1 }}
             className="flex items-center gap-2 font-semibold text-white"
           >
             <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-zinc-900 ring-1 ring-white/10">
@@ -232,6 +234,7 @@ const rootRoute = createRootRoute({
 function parseBrowseSearch(search: Record<string, unknown>) {
   return {
     source: typeof search.source === "string" ? search.source : "",
+    group: typeof search.group === "string" ? search.group : "",
     path: typeof search.path === "string" ? search.path : "",
     mode:
       search.mode === "folders" || search.mode === "flat"
@@ -255,8 +258,10 @@ const indexRoute = createRoute({
   path: "/",
   validateSearch: parseBrowseSearch,
   component: function IndexRouteComponent() {
-    const { source, path, mode, sort, page } = indexRoute.useSearch();
-    return <HomePage source={source} path={path} mode={mode} sort={sort} page={page} />;
+    const { source, group, path, mode, sort, page } = indexRoute.useSearch();
+    return (
+      <HomePage source={source} group={group} path={path} mode={mode} sort={sort} page={page} />
+    );
   },
 });
 
@@ -266,8 +271,17 @@ const libraryRoute = createRoute({
   validateSearch: parseBrowseSearch,
   component: function LibraryRouteComponent() {
     const { libraryId } = libraryRoute.useParams();
-    const { path, mode, sort, page } = libraryRoute.useSearch();
-    return <HomePage source={libraryId} path={path} mode={mode} sort={sort} page={page} />;
+    const { group, path, mode, sort, page } = libraryRoute.useSearch();
+    return (
+      <HomePage
+        source={libraryId}
+        group={group}
+        path={path}
+        mode={mode}
+        sort={sort}
+        page={page}
+      />
+    );
   },
 });
 

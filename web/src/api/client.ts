@@ -4,10 +4,13 @@ import type {
   ClientCapabilities,
   FolderTreeNode,
   FontsListResponse,
+  GroupItemsResponse,
+  GroupMemberships,
   HardwareProfile,
   JobRecord,
   Library,
   LibraryKind,
+  MediaGroup,
   MediaItemDetail,
   MediaItemSummary,
   MetadataCandidate,
@@ -101,6 +104,7 @@ export const api = {
     mode?: string;
     q?: string;
     sort?: string;
+    category?: "all" | "uncategorized";
   }) => {
     const params = new URLSearchParams();
     if (opts?.source) params.set("source", opts.source);
@@ -108,18 +112,26 @@ export const api = {
     if (opts?.mode) params.set("mode", opts.mode);
     if (opts?.q) params.set("q", opts.q);
     if (opts?.sort) params.set("sort", opts.sort);
+    if (opts?.category) params.set("category", opts.category);
     const qs = params.toString();
     return request<BrowseResponse>(`/api/v1/browse${qs ? `?${qs}` : ""}`);
   },
   browseLibrary: (
     id: string,
-    opts?: { path?: string; mode?: string; q?: string; sort?: string }
+    opts?: {
+      path?: string;
+      mode?: string;
+      q?: string;
+      sort?: string;
+      category?: "all" | "uncategorized";
+    }
   ) => {
     const params = new URLSearchParams();
     if (opts?.path) params.set("path", opts.path);
     if (opts?.mode) params.set("mode", opts.mode);
     if (opts?.q) params.set("q", opts.q);
     if (opts?.sort) params.set("sort", opts.sort);
+    if (opts?.category) params.set("category", opts.category);
     const qs = params.toString();
     return request<BrowseResponse>(
       `/api/v1/libraries/${encodeURIComponent(id)}/browse${qs ? `?${qs}` : ""}`
@@ -169,12 +181,69 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  clearProgress: (itemId: string) =>
+    request<void>(`/api/v1/progress/${encodeURIComponent(itemId)}`, {
+      method: "DELETE",
+    }),
   getPreferences: () => request<Record<string, unknown>>("/api/v1/preferences"),
   setPreferences: (prefs: Record<string, unknown>) =>
     request<Record<string, unknown>>("/api/v1/preferences", {
       method: "PUT",
       body: JSON.stringify(prefs),
     }),
+
+  // Per-user Media Groups (Collections)
+  listGroups: () => request<MediaGroup[]>("/api/v1/groups"),
+  listGroupMemberships: () => request<GroupMemberships>("/api/v1/groups/memberships"),
+  createGroup: (name: string, description?: string | null) =>
+    request<MediaGroup>("/api/v1/groups", {
+      method: "POST",
+      body: JSON.stringify({ name, description: description ?? null }),
+    }),
+  updateGroup: (id: string, name: string, description?: string | null) =>
+    request<MediaGroup>(`/api/v1/groups/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify({ name, description: description ?? null }),
+    }),
+  deleteGroup: (id: string) =>
+    request<void>(`/api/v1/groups/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  listGroupItems: (id: string, opts?: { q?: string; sort?: string }) => {
+    const params = new URLSearchParams();
+    if (opts?.q) params.set("q", opts.q);
+    if (opts?.sort) params.set("sort", opts.sort);
+    const qs = params.toString();
+    return request<GroupItemsResponse>(
+      `/api/v1/groups/${encodeURIComponent(id)}/items${qs ? `?${qs}` : ""}`
+    );
+  },
+  addItemsToGroup: (groupId: string, media_item_ids: string[]) =>
+    request<MediaGroup>(`/api/v1/groups/${encodeURIComponent(groupId)}/items`, {
+      method: "POST",
+      body: JSON.stringify({ media_item_ids }),
+    }),
+  addFolderToGroup: (groupId: string, library_id: string, folder_path: string) =>
+    request<MediaGroup>(`/api/v1/groups/${encodeURIComponent(groupId)}/folder`, {
+      method: "POST",
+      body: JSON.stringify({ library_id, folder_path }),
+    }),
+  removeFolderFromGroup: (groupId: string, library_id: string, folder_path: string) => {
+    const params = new URLSearchParams({ library_id, folder_path });
+    return request<void>(
+      `/api/v1/groups/${encodeURIComponent(groupId)}/folder?${params.toString()}`,
+      { method: "DELETE" }
+    );
+  },
+  removeItemFromGroup: (groupId: string, itemId: string) =>
+    request<void>(
+      `/api/v1/groups/${encodeURIComponent(groupId)}/items/${encodeURIComponent(itemId)}`,
+      { method: "DELETE" }
+    ),
+  getItemGroups: (itemId: string) =>
+    request<string[]>(`/api/v1/items/${encodeURIComponent(itemId)}/groups`),
+  getFolderGroups: (library_id: string, folder_path: string) => {
+    const params = new URLSearchParams({ library_id, folder_path });
+    return request<string[]>(`/api/v1/folders/groups?${params.toString()}`);
+  },
 
   // Admin: Users, Hardware, Settings & Metadata Review
   listUsers: () => request<User[]>("/api/v1/admin/users"),

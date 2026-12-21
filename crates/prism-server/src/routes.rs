@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, SET_COOKIE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -12,8 +12,9 @@ use axum::{Json, Router};
 use futures::{Stream, StreamExt};
 use prism_core::auth::{hash_password, verify_password};
 use prism_core::models::{
-    BrowseResponse, FolderTreeNode, JobRecord, Library, LibraryKind, MediaItemDetail,
-    MediaItemSummary, User, UserRole, WatchProgress,
+    BrowseResponse, FolderTreeNode, GroupItemsResponse, GroupMembershipsResponse, JobRecord,
+    Library, LibraryKind, MediaGroup, MediaItemDetail, MediaItemSummary, User, UserRole,
+    WatchProgress,
 };
 use prism_core::PrismError;
 use prism_media::HardwareProfile;
@@ -110,10 +111,31 @@ pub fn api_router() -> Router<AppState> {
         // Media items, search, thumbnails & streaming (all ACL-enforced)
         .route("/api/v1/search", get(search_media))
         .route("/api/v1/items/{id}", get(get_item_detail))
+        .route("/api/v1/items/{id}/groups", get(get_item_groups))
         .route("/api/v1/items/{id}/thumb", get(get_item_thumb))
         .route("/api/v1/stream/{id}/direct", get(stream_direct))
+        // Per-user media groups (collections)
+        .route("/api/v1/groups", get(list_groups).post(create_group))
+        .route("/api/v1/groups/memberships", get(list_group_memberships))
+        .route("/api/v1/groups/{id}", put(update_group).delete(delete_group))
+        .route(
+            "/api/v1/groups/{id}/items",
+            get(list_group_items).post(add_group_items),
+        )
+        .route(
+            "/api/v1/groups/{id}/folder",
+            post(add_group_folder).delete(remove_group_folder),
+        )
+        .route(
+            "/api/v1/groups/{id}/items/{item_id}",
+            delete(remove_group_item),
+        )
+        .route("/api/v1/folders/groups", get(get_folder_groups))
         // Per-user progress & preferences
-        .route("/api/v1/progress/{item_id}", put(save_progress))
+        .route(
+            "/api/v1/progress/{item_id}",
+            put(save_progress).delete(clear_progress),
+        )
         .route("/api/v1/continue-watching", get(list_continue_watching))
         .route("/api/v1/preferences", get(get_preferences).put(set_preferences))
         // Live SSE scan events
@@ -478,6 +500,8 @@ struct UnifiedBrowseQuery {
     q: Option<String>,
     #[serde(default = "default_browse_sort")]
     sort: String,
+    #[serde(default = "default_browse_category")]
+    category: String,
 }
 
 async fn browse_unified(
@@ -488,7 +512,15 @@ async fn browse_unified(
     let source = q.source.as_deref().filter(|s| !s.is_empty() && *s != "all");
     let res = state
         .db
-        .browse_unified(&user, source, &q.path, &q.mode, q.q.as_deref(), &q.sort)
+        .browse_unified(
+            &user,
+            source,
+            &q.path,
+            &q.mode,
+            q.q.as_deref(),
+            &q.sort,
+            &q.category,
+        )
         .await?;
     Ok(Json(res))
 }
@@ -503,6 +535,8 @@ struct BrowseQuery {
     q: Option<String>,
     #[serde(default = "default_browse_sort")]
     sort: String,
+    #[serde(default = "default_browse_category")]
+    category: String,
 }
 
 fn default_browse_mode() -> String {
@@ -511,6 +545,10 @@ fn default_browse_mode() -> String {
 
 fn default_browse_sort() -> String {
     "name".to_string()
+}
+
+fn default_browse_category() -> String {
+    "all".to_string()
 }
 
 #[utoipa::path(get, path = "/api/v1/libraries/{id}/browse", responses((status = 200, body = BrowseResponse)))]
@@ -522,7 +560,15 @@ async fn browse_library(
 ) -> ApiResult<Json<BrowseResponse>> {
     let res = state
         .db
-        .browse_library(&user, &id, &q.path, &q.mode, q.q.as_deref(), &q.sort)
+        .browse_library(
+            &user,
+            &id,
+            &q.path,
+            &q.mode,
+            q.q.as_deref(),
+            &q.sort,
+            &q.category,
+        )
         .await?;
     Ok(Json(res))
 }
@@ -599,15 +645,227 @@ async fn get_item_thumb(
     Ok(resp)
 }
 
+#[derive(Deserialize, Default)]
+struct DirectStreamQuery {
+    #[serde(default)]
+    download: bool,
+}
+
 async fn stream_direct(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<DirectStreamQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let (source_path, _) = state.db.get_item_source_path_for_user(&user, &id).await?;
-    info!(user = %user.username, item_id = %id, "direct play stream requested");
-    serve_media_file(&PathBuf::from(source_path), &headers).await
+    let (source_path, file_name) = state.db.get_item_download_info_for_user(&user, &id).await?;
+    info!(
+        user = %user.username,
+        item_id = %id,
+        download = q.download,
+        "direct play stream requested"
+    );
+    let mut resp = serve_media_file(&PathBuf::from(source_path), &headers).await?;
+    if q.download {
+        let header_val = build_content_disposition(&file_name);
+        if let Ok(hv) = HeaderValue::from_str(&header_val) {
+            resp.headers_mut().insert(CONTENT_DISPOSITION, hv);
+        }
+    }
+    Ok(resp)
+}
+
+fn build_content_disposition(file_name: &str) -> String {
+    let ascii_fallback: String = file_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let fallback = if ascii_fallback.trim().is_empty() {
+        "video".to_string()
+    } else {
+        ascii_fallback.replace('"', "")
+    };
+    let mut encoded = String::with_capacity(file_name.len() * 2);
+    for b in file_name.as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+            encoded.push(c);
+        } else {
+            encoded.push_str(&format!("%{:02X}", b));
+        }
+    }
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+// ---------------- Per-User Media Groups ----------------
+
+async fn list_groups(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> ApiResult<Json<Vec<MediaGroup>>> {
+    Ok(Json(state.db.list_groups_for_user(&user).await?))
+}
+
+async fn list_group_memberships(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> ApiResult<Json<GroupMembershipsResponse>> {
+    Ok(Json(state.db.get_user_group_memberships(&user).await?))
+}
+
+#[derive(Deserialize)]
+struct GroupPayload {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+async fn create_group(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<GroupPayload>,
+) -> ApiResult<Json<MediaGroup>> {
+    let group = state
+        .db
+        .create_group(&user, &req.name, req.description.as_deref())
+        .await?;
+    Ok(Json(group))
+}
+
+async fn update_group(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<GroupPayload>,
+) -> ApiResult<Json<MediaGroup>> {
+    let group = state
+        .db
+        .update_group(&user, &id, &req.name, req.description.as_deref())
+        .await?;
+    Ok(Json(group))
+}
+
+async fn delete_group(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    state.db.delete_group(&user, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct GroupItemsQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default = "default_group_sort")]
+    sort: String,
+}
+
+fn default_group_sort() -> String {
+    "recent".to_string()
+}
+
+async fn list_group_items(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<GroupItemsQuery>,
+) -> ApiResult<Json<GroupItemsResponse>> {
+    let res = state
+        .db
+        .list_group_items(&user, &id, q.q.as_deref(), &q.sort)
+        .await?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct AddGroupItemsRequest {
+    media_item_ids: Vec<String>,
+}
+
+async fn add_group_items(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<AddGroupItemsRequest>,
+) -> ApiResult<Json<MediaGroup>> {
+    let group = state
+        .db
+        .add_items_to_group(&user, &id, &req.media_item_ids)
+        .await?;
+    Ok(Json(group))
+}
+
+#[derive(Deserialize)]
+struct FolderGroupTarget {
+    library_id: String,
+    folder_path: String,
+}
+
+async fn add_group_folder(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<FolderGroupTarget>,
+) -> ApiResult<Json<MediaGroup>> {
+    let group = state
+        .db
+        .add_folder_to_group(&user, &id, &req.library_id, &req.folder_path)
+        .await?;
+    Ok(Json(group))
+}
+
+async fn remove_group_folder(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<FolderGroupTarget>,
+) -> ApiResult<StatusCode> {
+    state
+        .db
+        .remove_folder_from_group(&user, &id, &q.library_id, &q.folder_path)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_folder_groups(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<FolderGroupTarget>,
+) -> ApiResult<Json<Vec<String>>> {
+    let ids = state
+        .db
+        .get_folder_group_ids(&user, &q.library_id, &q.folder_path)
+        .await?;
+    Ok(Json(ids))
+}
+
+async fn remove_group_item(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path((id, item_id)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    state
+        .db
+        .remove_item_from_group(&user, &id, &item_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_item_groups(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<String>>> {
+    let ids = state.db.get_item_group_ids(&user, &id).await?;
+    Ok(Json(ids))
 }
 
 // ---------------- Progress & Preferences ----------------
@@ -649,6 +907,15 @@ async fn save_progress(
         )
         .await?;
     Ok(Json(progress))
+}
+
+async fn clear_progress(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+) -> ApiResult<StatusCode> {
+    state.db.clear_watch_progress(&user, &item_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(get, path = "/api/v1/continue-watching", responses((status = 200, body = Vec<MediaItemSummary>)))]
