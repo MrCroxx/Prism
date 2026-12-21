@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="prism-bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A1A24"/>
+      <stop offset="100%" stop-color="#09090D"/>
+    </linearGradient>
+    <linearGradient id="prism-left" x1="64" y1="24" x2="26" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#4338CA"/>
+    </linearGradient>
+    <linearGradient id="prism-right" x1="64" y1="24" x2="102" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#prism-bg)" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="2"/>
+  <g transform="translate(18 18) scale(1.4375)">
+    <path d="M32 7L8.2 51.5C7.1 53.5 8.5 56 10.8 56H32V7Z" fill="url(#prism-left)"/>
+    <path d="M32 7L55.8 51.5C56.9 53.5 55.5 56 53.2 56H32V7Z" fill="url(#prism-right)"/>
+    <path d="M32 7V56" stroke="#FFFFFF" stroke-opacity="0.25" stroke-width="1.2"/>
+    <path d="M27 29.8C27 28.4 28.5 27.6 29.7 28.3L41.2 35C42.4 35.7 42.4 37.3 41.2 38L29.7 44.7C28.5 45.4 27 44.6 27 43.2V29.8Z" fill="#FFFFFF" fill-opacity="0.95"/>
+  </g>
+</svg>

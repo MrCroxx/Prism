@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Film } from "lucide-react";
 import { api, ApiError } from "@/api/client";
+import { PrismLogo } from "@/components/PrismLogo";
 
 export function AuthPage({
   needsSetup,
@@ -35,8 +35,8 @@ export function AuthPage({
     <div className="flex min-h-screen items-center justify-center bg-zinc-950 px-4">
       <div className="w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-900/70 p-7 shadow-2xl backdrop-blur">
         <div className="mb-6 flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-500/20 text-indigo-400">
-            <Film className="h-5 w-5" />
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-zinc-950 ring-1 ring-white/10">
+            <PrismLogo className="h-6 w-6" />
           </div>
           <div>
             <h1 className="text-lg font-semibold text-white">Prism</h1>
