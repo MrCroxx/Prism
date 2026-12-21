@@ -40,9 +40,7 @@ export function AuthPage({
           </div>
           <div>
             <h1 className="text-lg font-semibold text-white">Prism</h1>
-            <p className="text-xs text-zinc-400">
-              {needsSetup ? "Create initial admin account" : "Sign in to your media server"}
-            </p>
+            {needsSetup && <p className="text-xs text-zinc-400">Setup</p>}
           </div>
         </div>
 
@@ -75,7 +73,7 @@ export function AuthPage({
               autoComplete={needsSetup ? "new-password" : "current-password"}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="At least 6 characters"
+              placeholder="Password"
               className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
             />
           </div>
@@ -91,11 +89,7 @@ export function AuthPage({
             disabled={mutation.isPending}
             className="w-full rounded-lg bg-indigo-500 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-400 disabled:opacity-50"
           >
-            {mutation.isPending
-              ? "Please wait..."
-              : needsSetup
-                ? "Initialize Prism"
-                : "Sign In"}
+            {mutation.isPending ? "..." : needsSetup ? "Setup" : "Sign In"}
           </button>
           {onCancel && (
             <button

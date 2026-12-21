@@ -303,3 +303,24 @@ export interface SubtitleStylePrefs {
   bottomMarginPx: number;
   outline: boolean;
 }
+
+export interface MediaGroup {
+  id: string;
+  name: string;
+  description: string | null;
+  item_count: number;
+  cover_item_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GroupItemsResponse {
+  group: MediaGroup;
+  folders: FolderEntry[];
+  items: MediaItemSummary[];
+}
+
+export interface GroupMemberships {
+  items: Record<string, string[]>;
+  folders: Record<string, string[]>;
+}

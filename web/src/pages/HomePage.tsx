@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useMemo, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
@@ -7,18 +7,41 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  FileText,
   Folder,
+  FolderPlus,
   FolderTree,
+  Layers,
   LayoutGrid,
   List,
   Pencil,
+  Plus,
   RotateCcw,
   Search,
+  Trash2,
   X,
 } from "lucide-react";
 import { api, formatCompactBytes, resolutionLabel } from "@/api/client";
-import type { FolderEntry, FolderTreeNode, MediaItemSummary, User } from "@/api/types";
+import type {
+  FolderEntry,
+  FolderTreeNode,
+  MediaGroup,
+  MediaItemSummary,
+  User,
+} from "@/api/types";
+import {
+  FolderRenameModal,
+  GroupFormModal,
+  GroupPickerModal,
+  ItemIdentifyModal,
+  ItemRenameModal,
+  MediaInfoModal,
+  type GroupPickerTarget,
+} from "@/components/MediaActionDialogs";
+import {
+  FolderCardMenu,
+  type FolderMenuAction,
+  type MediaMenuAction,
+} from "@/components/MediaActionMenu";
 import { FolderCard, MediaCard, MediaListRow } from "@/components/MediaCard";
 import { computeCollisionDiffs } from "@/utils/versionDiff";
 
@@ -30,7 +53,9 @@ type LayoutMode = "grid" | "list";
 const PAGE_SIZE_OPTIONS = [30, 60, 120, 240] as const;
 const DEFAULT_PAGE_SIZE = 60;
 const PAGE_SIZE_KEY = "prism:page_size";
-const SHOW_FILENAMES_KEY = "prism:show_filenames";
+const HOME_CATEGORY_KEY = "prism:home_category";
+
+export type HomeCategory = "all" | "uncategorized";
 
 type GridEntry =
   | { kind: "folder"; data: FolderEntry }
@@ -38,12 +63,14 @@ type GridEntry =
 
 export function HomePage({
   source,
+  group,
   path,
   mode,
   sort,
   page,
 }: {
   source: string;
+  group: string;
   path: string;
   mode: BrowseMode;
   sort: SortKey;
@@ -51,18 +78,12 @@ export function HomePage({
 }) {
   const qc = useQueryClient();
   const user = qc.getQueryData<User>(["me"]);
+  const isAdmin = user?.role === "admin";
   const navigate = useNavigate();
   const [filterInput, setFilterInput] = useState("");
   const deferredFilter = useDeferredValue(filterInput);
   const [layout, setLayout] = useState<LayoutMode>("grid");
   const [treeOpen, setTreeOpen] = useState(false);
-  const [showFilenames, setShowFilenames] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(SHOW_FILENAMES_KEY) === "1";
-    } catch {
-      return false;
-    }
-  });
   const [pageSize, setPageSize] = useState<number>(() => {
     try {
       const raw = Number(localStorage.getItem(PAGE_SIZE_KEY));
@@ -71,25 +92,110 @@ export function HomePage({
       return DEFAULT_PAGE_SIZE;
     }
   });
+  const [homeCategory, setHomeCategory] = useState<HomeCategory>(() => {
+    try {
+      return localStorage.getItem(HOME_CATEGORY_KEY) === "uncategorized"
+        ? "uncategorized"
+        : "all";
+    } catch {
+      return "all";
+    }
+  });
   const [editingFolder, setEditingFolder] = useState(false);
   const [folderTitleInput, setFolderTitleInput] = useState("");
   const [folderOrigInput, setFolderOrigInput] = useState("");
   const [folderNoteInput, setFolderNoteInput] = useState("");
 
-  const activeSource = source && source !== "all" ? source : "";
+  // Dialog states for 3-dot menus & group management
+  const [groupPickerTarget, setGroupPickerTarget] = useState<GroupPickerTarget | null>(null);
+  const [groupFormState, setGroupFormState] = useState<{ open: boolean; group: MediaGroup | null }>({
+    open: false,
+    group: null,
+  });
+  const [infoItem, setInfoItem] = useState<MediaItemSummary | null>(null);
+  const [renameItem, setRenameItem] = useState<MediaItemSummary | null>(null);
+  const [identifyItem, setIdentifyItem] = useState<MediaItemSummary | null>(null);
+  const [renameFolderTarget, setRenameFolderTarget] = useState<FolderEntry | null>(null);
+  const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMsg(null);
+      toastTimerRef.current = null;
+    }, 2600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const activeGroupId = group.trim();
+  const activeSource = !activeGroupId && source && source !== "all" ? source : "";
 
   const librariesQuery = useQuery({
     queryKey: ["libraries"],
     queryFn: api.listLibraries,
   });
 
+  const groupsQuery = useQuery({
+    queryKey: ["groups"],
+    queryFn: api.listGroups,
+  });
+
+  const membershipsQuery = useQuery({
+    queryKey: ["group-memberships"],
+    queryFn: api.listGroupMemberships,
+  });
+
+  const prefsQuery = useQuery({
+    queryKey: ["preferences"],
+    queryFn: api.getPreferences,
+    staleTime: 60_000,
+  });
+
+  useEffect(() => {
+    const remote = prefsQuery.data?.home_category;
+    if (remote === "all" || remote === "uncategorized") {
+      setHomeCategory(remote);
+      try {
+        localStorage.setItem(HOME_CATEGORY_KEY, remote);
+      } catch {
+        // ignore
+      }
+    }
+  }, [prefsQuery.data?.home_category]);
+
+  const changeHomeCategory = useCallback(
+    (next: HomeCategory) => {
+      setHomeCategory(next);
+      try {
+        localStorage.setItem(HOME_CATEGORY_KEY, next);
+      } catch {
+        // ignore
+      }
+      const existingPrefs = qc.getQueryData<Record<string, unknown>>(["preferences"]) ?? {};
+      const merged = { ...existingPrefs, home_category: next };
+      qc.setQueryData(["preferences"], merged);
+      void api.setPreferences(merged).catch(() => {});
+    },
+    [qc]
+  );
+
   const continueQuery = useQuery({
     queryKey: ["continue-watching"],
     queryFn: api.continueWatching,
   });
 
+  const effectiveCategory: HomeCategory = path ? "all" : homeCategory;
+
   const browseQuery = useQuery({
-    queryKey: ["browse", activeSource || "all", path, mode, deferredFilter, sort],
+    queryKey: ["browse", activeSource || "all", path, mode, deferredFilter, sort, effectiveCategory],
     queryFn: () =>
       api.browseUnified({
         source: activeSource || undefined,
@@ -97,14 +203,27 @@ export function HomePage({
         mode,
         q: deferredFilter.trim() || undefined,
         sort,
+        category: effectiveCategory,
       }),
+    enabled: !activeGroupId,
+    placeholderData: (prev) => prev,
+  });
+
+  const groupItemsQuery = useQuery({
+    queryKey: ["group-items", activeGroupId, deferredFilter, sort],
+    queryFn: () =>
+      api.listGroupItems(activeGroupId, {
+        q: deferredFilter.trim() || undefined,
+        sort,
+      }),
+    enabled: Boolean(activeGroupId),
     placeholderData: (prev) => prev,
   });
 
   const treeQuery = useQuery({
     queryKey: ["folder-tree", activeSource],
     queryFn: () => api.getFolderTree(activeSource),
-    enabled: Boolean(activeSource),
+    enabled: Boolean(activeSource) && !activeGroupId,
     staleTime: 60_000,
   });
 
@@ -123,32 +242,49 @@ export function HomePage({
     },
   });
 
-  const toggleFilenames = () => {
-    setShowFilenames((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem(SHOW_FILENAMES_KEY, next ? "1" : "0");
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  };
+  const deleteGroupMut = useMutation({
+    mutationFn: (id: string) => api.deleteGroup(id),
+    onSuccess: async () => {
+      setConfirmDeleteGroup(false);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["groups"] }),
+        qc.invalidateQueries({ queryKey: ["group-memberships"] }),
+        qc.invalidateQueries({ queryKey: ["group-items"] }),
+        qc.invalidateQueries({ queryKey: ["browse"] }),
+      ]);
+      showToast("Group deleted");
+      goTo({ group: "", source: "", path: "", page: 1 });
+    },
+  });
 
   const goTo = (next: {
     source?: string;
+    group?: string;
     path?: string;
     mode?: BrowseMode;
     sort?: SortKey;
     page?: number;
   }) => {
-    const nextSource = next.source !== undefined ? next.source : activeSource;
-    const nextPath = next.path !== undefined ? next.path : nextSource ? path : "";
+    const nextGroup = next.group !== undefined ? next.group : activeGroupId;
+    const nextSource = nextGroup
+      ? ""
+      : next.source !== undefined
+        ? next.source
+        : activeSource;
+    const nextPath = nextGroup
+      ? ""
+      : next.path !== undefined
+        ? next.path
+        : nextSource
+          ? path
+          : "";
     setEditingFolder(false);
+    setConfirmDeleteGroup(false);
     void navigate({
       to: "/",
       search: {
         source: nextSource,
+        group: nextGroup,
         path: nextSource ? nextPath : "",
         mode: next.mode ?? mode,
         sort: next.sort ?? sort,
@@ -161,46 +297,204 @@ export function HomePage({
   };
 
   useEffect(() => {
-    if (!activeSource) setTreeOpen(false);
-  }, [activeSource]);
+    if (!activeSource || activeGroupId) setTreeOpen(false);
+  }, [activeSource, activeGroupId]);
 
   useEffect(() => {
     if (page !== 1 && deferredFilter !== "") {
       void navigate({
         to: "/",
-        search: { source: activeSource, path, mode, sort, page: 1 },
+        search: { source: activeSource, group: activeGroupId, path, mode, sort, page: 1 },
         replace: true,
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deferredFilter]);
 
+  const invalidateProgressAndViews = useCallback(async () => {
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: ["browse"] }),
+      qc.invalidateQueries({ queryKey: ["group-items"] }),
+      qc.invalidateQueries({ queryKey: ["continue-watching"] }),
+    ]);
+  }, [qc]);
+
+  const handleMediaAction = useCallback(
+    async (action: MediaMenuAction) => {
+      switch (action.type) {
+        case "play":
+          void navigate({ to: "/watch/$itemId", params: { itemId: action.item.id } });
+          return;
+        case "play_from_start":
+          try {
+            await api.clearProgress(action.item.id);
+            await invalidateProgressAndViews();
+          } catch {
+            // proceed to watch anyway
+          }
+          void navigate({ to: "/watch/$itemId", params: { itemId: action.item.id } });
+          return;
+        case "add_to_group":
+          setGroupPickerTarget({ kind: "item", item: action.item });
+          return;
+        case "remove_from_group":
+          try {
+            await api.removeItemFromGroup(action.groupId, action.item.id);
+            await Promise.all([
+              qc.invalidateQueries({ queryKey: ["groups"] }),
+              qc.invalidateQueries({ queryKey: ["group-memberships"] }),
+              qc.invalidateQueries({ queryKey: ["group-items"] }),
+              qc.invalidateQueries({ queryKey: ["browse"] }),
+              qc.invalidateQueries({ queryKey: ["item-groups", action.item.id] }),
+            ]);
+            showToast("Removed from group");
+          } catch {
+            showToast("Failed to remove from group");
+          }
+          return;
+        case "mark_watched": {
+          const dur = action.item.duration_ms ?? action.item.progress?.duration_ms ?? 1000;
+          try {
+            await api.saveProgress(action.item.id, {
+              position_ms: dur,
+              duration_ms: dur,
+              completed: true,
+            });
+            await invalidateProgressAndViews();
+            showToast("Marked as watched");
+          } catch {
+            showToast("Failed to update watch status");
+          }
+          return;
+        }
+        case "mark_unwatched":
+        case "reset_progress":
+          try {
+            await api.clearProgress(action.item.id);
+            await invalidateProgressAndViews();
+            showToast(
+              action.type === "mark_unwatched" ? "Marked as unwatched" : "Watch progress reset"
+            );
+          } catch {
+            showToast("Failed to reset progress");
+          }
+          return;
+        case "open_folder":
+          goTo({
+            group: "",
+            source: action.item.library_id,
+            path: action.item.dir_path,
+            mode: "folders",
+            page: 1,
+          });
+          return;
+        case "info":
+          setInfoItem(action.item);
+          return;
+        case "download": {
+          const a = document.createElement("a");
+          a.href = `/api/v1/stream/${encodeURIComponent(action.item.id)}/direct?download=1`;
+          a.download = action.item.file_name;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          return;
+        }
+        case "copy_link": {
+          const url = `${window.location.origin}/watch/${encodeURIComponent(action.item.id)}`;
+          try {
+            await navigator.clipboard.writeText(url);
+            showToast("Link copied");
+          } catch {
+            showToast("Copy failed");
+          }
+          return;
+        }
+        case "rename":
+          setRenameItem(action.item);
+          return;
+        case "identify":
+          setIdentifyItem(action.item);
+          return;
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [invalidateProgressAndViews, navigate, qc, showToast]
+  );
+
+  const handleFolderAction = useCallback(
+    async (action: FolderMenuAction) => {
+      switch (action.type) {
+        case "open":
+          goTo({ group: "", source: action.folder.library_id, path: action.folder.path, page: 1 });
+          return;
+        case "add_to_group":
+          setGroupPickerTarget({ kind: "folder", folder: action.folder });
+          return;
+        case "remove_from_group":
+          try {
+            await api.removeFolderFromGroup(
+              action.groupId,
+              action.folder.library_id,
+              action.folder.path
+            );
+            await Promise.all([
+              qc.invalidateQueries({ queryKey: ["groups"] }),
+              qc.invalidateQueries({ queryKey: ["group-memberships"] }),
+              qc.invalidateQueries({ queryKey: ["group-items"] }),
+              qc.invalidateQueries({ queryKey: ["browse"] }),
+              qc.invalidateQueries({
+                queryKey: ["folder-groups", action.folder.library_id, action.folder.path],
+              }),
+            ]);
+            showToast("Removed folder from group");
+          } catch {
+            showToast("Failed to remove folder from group");
+          }
+          return;
+        case "rename":
+          setRenameFolderTarget(action.folder);
+          return;
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeGroupId, activeSource, mode, path, qc, showToast, sort]
+  );
+
   const libraries = librariesQuery.data ?? [];
+  const groups = groupsQuery.data ?? [];
+  const itemMemberships = membershipsQuery.data?.items ?? {};
+  const folderMemberships = membershipsQuery.data?.folders ?? {};
   const continueItems = continueQuery.data ?? [];
   const treeNodes = treeQuery.data ?? [];
 
+  const activeGroupObj =
+    groupItemsQuery.data?.group ?? groups.find((g) => g.id === activeGroupId) ?? null;
+
   const data = browseQuery.data;
-  const folders = data?.folders ?? [];
-  const items = data?.items ?? [];
-  const breadcrumbs = data?.breadcrumbs ?? [];
-  const currentFolder = data?.current_folder ?? null;
-  const totalInSubtree = data?.total_items_in_subtree ?? 0;
+  const folders = activeGroupId ? (groupItemsQuery.data?.folders ?? []) : (data?.folders ?? []);
+  const items = activeGroupId ? (groupItemsQuery.data?.items ?? []) : (data?.items ?? []);
+  const breadcrumbs = activeGroupId ? [] : (data?.breadcrumbs ?? []);
+  const currentFolder = activeGroupId ? null : (data?.current_folder ?? null);
+  const totalInSubtree = activeGroupId
+    ? folders.length + items.length
+    : (data?.total_items_in_subtree ?? 0);
 
   const collisionDiffs = useMemo(
     () => computeCollisionDiffs(folders, items),
     [folders, items]
   );
 
-  if (librariesQuery.isLoading && !browseQuery.data) {
+  if (librariesQuery.isLoading && !browseQuery.data && !groupItemsQuery.data) {
     return <div className="py-16 text-center text-sm text-zinc-500">Loading...</div>;
   }
 
   if (libraries.length === 0 && !librariesQuery.isLoading) {
     return (
       <div className="rounded-2xl border border-dashed border-zinc-800 py-16 text-center text-sm text-zinc-500">
-        No media sources configured.{" "}
+        No libraries.{" "}
         <Link to="/admin" className="text-indigo-400 hover:underline">
-          Add in Settings
+          Settings
         </Link>
       </div>
     );
@@ -230,10 +524,14 @@ export function HomePage({
   };
 
   const showContinue =
-    continueItems.length > 0 && !path && safePage === 1 && !deferredFilter.trim();
+    continueItems.length > 0 &&
+    !path &&
+    !activeGroupId &&
+    safePage === 1 &&
+    !deferredFilter.trim();
 
   const openFolder = (folder: FolderEntry) => {
-    goTo({ source: folder.library_id, path: folder.path, page: 1 });
+    goTo({ group: "", source: folder.library_id, path: folder.path, page: 1 });
   };
 
   const openFolderEditor = () => {
@@ -245,6 +543,9 @@ export function HomePage({
   };
 
   const totalAllItems = libraries.reduce((sum, l) => sum + l.item_count, 0);
+  const activeGroupSummary = activeGroupObj
+    ? { id: activeGroupObj.id, name: activeGroupObj.name }
+    : null;
 
   return (
     <div className="space-y-7 pb-10">
@@ -256,7 +557,13 @@ export function HomePage({
           </h2>
           <div className="grid grid-cols-2 gap-x-4 gap-y-5 sm:grid-cols-3 lg:grid-cols-5">
             {continueItems.slice(0, 5).map((item) => (
-              <MediaCard key={item.id} item={item} showRawFilename={showFilenames} />
+              <MediaCard
+                key={item.id}
+                item={item}
+                isAdmin={isAdmin}
+                groupCount={itemMemberships[item.id]?.length ?? 0}
+                onMenuAction={(a) => void handleMediaAction(a)}
+              />
             ))}
           </div>
         </section>
@@ -372,9 +679,9 @@ export function HomePage({
                 <div className="inline-flex h-8 items-center rounded-lg border border-zinc-800 bg-zinc-900/70 p-0.5 text-xs">
                   <button
                     type="button"
-                    onClick={() => goTo({ source: "", path: "", page: 1 })}
+                    onClick={() => goTo({ group: "", source: "", path: "", page: 1 })}
                     className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
-                      !activeSource
+                      !activeSource && !activeGroupId
                         ? "bg-zinc-800 text-white"
                         : "text-zinc-400 hover:text-zinc-200"
                     }`}
@@ -388,9 +695,9 @@ export function HomePage({
                     <button
                       key={lib.id}
                       type="button"
-                      onClick={() => goTo({ source: lib.id, path: "", page: 1 })}
+                      onClick={() => goTo({ group: "", source: lib.id, path: "", page: 1 })}
                       className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
-                        activeSource === lib.id
+                        !activeGroupId && activeSource === lib.id
                           ? "bg-zinc-800 text-white"
                           : "text-zinc-400 hover:text-zinc-200"
                       }`}
@@ -405,7 +712,7 @@ export function HomePage({
               )}
 
               {/* Folder Tree toggle when browsing a specific source */}
-              {activeSource && treeNodes.length > 0 && (
+              {activeSource && !activeGroupId && treeNodes.length > 0 && (
                 <button
                   type="button"
                   onClick={() => setTreeOpen((v) => !v)}
@@ -421,13 +728,13 @@ export function HomePage({
               )}
 
               {/* Breadcrumbs when drilled into a folder */}
-              {path && (
+              {path && !activeGroupId && (
                 <nav className="flex min-w-0 items-center gap-1 overflow-x-auto text-sm">
                   {libraries.length > 1 && (
                     <>
                       <button
                         type="button"
-                        onClick={() => goTo({ source: "", path: "", page: 1 })}
+                        onClick={() => goTo({ group: "", source: "", path: "", page: 1 })}
                         className="shrink-0 text-zinc-400 hover:text-zinc-200"
                       >
                         All
@@ -440,7 +747,7 @@ export function HomePage({
                       {idx > 0 && <ChevronRight className="h-3.5 w-3.5 text-zinc-600" />}
                       <button
                         type="button"
-                        onClick={() => goTo({ source: activeSource, path: bc.path, page: 1 })}
+                        onClick={() => goTo({ group: "", source: activeSource, path: bc.path, page: 1 })}
                         className={
                           idx === breadcrumbs.length - 1
                             ? "max-w-[240px] truncate font-semibold text-white"
@@ -454,7 +761,44 @@ export function HomePage({
                   <span className="ml-1.5 shrink-0 text-xs tabular-nums text-zinc-500">
                     {totalInSubtree}
                   </span>
-                  {currentFolder && user?.role === "admin" && (
+                  {currentFolder && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setGroupPickerTarget({
+                          kind: "folder",
+                          folder: {
+                            library_id: currentFolder.library_id,
+                            path: currentFolder.folder_path,
+                            display_name: currentFolder.display_name,
+                            item_count: totalInSubtree,
+                          },
+                        })
+                      }
+                      className={`ml-1 flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] transition ${
+                        (folderMemberships[
+                          `${currentFolder.library_id}:${currentFolder.folder_path}`
+                        ]?.length ?? 0) > 0
+                          ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-300"
+                          : "border-zinc-800 text-zinc-400 hover:text-white"
+                      }`}
+                      title="Add this folder to group"
+                    >
+                      <FolderPlus className="h-3 w-3" />
+                      {(folderMemberships[
+                        `${currentFolder.library_id}:${currentFolder.folder_path}`
+                      ]?.length ?? 0) > 0 && (
+                        <span className="tabular-nums">
+                          {
+                            folderMemberships[
+                              `${currentFolder.library_id}:${currentFolder.folder_path}`
+                            ].length
+                          }
+                        </span>
+                      )}
+                    </button>
+                  )}
+                  {currentFolder && isAdmin && (
                     <button
                       type="button"
                       onClick={openFolderEditor}
@@ -485,20 +829,22 @@ export function HomePage({
                 />
               </div>
 
-              <div className="inline-flex h-8 rounded-lg border border-zinc-800 bg-zinc-900/80 p-0.5 text-xs">
-                {(["smart", "folders", "flat"] as BrowseMode[]).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => goTo({ mode: m, page: 1 })}
-                    className={`rounded-md px-2.5 font-medium transition ${
-                      mode === m ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    {m === "smart" ? "Smart" : m === "folders" ? "Folders" : "All"}
-                  </button>
-                ))}
-              </div>
+              {!activeGroupId && (
+                <div className="inline-flex h-8 rounded-lg border border-zinc-800 bg-zinc-900/80 p-0.5 text-xs">
+                  {(["smart", "folders", "flat"] as BrowseMode[]).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => goTo({ mode: m, page: 1 })}
+                      className={`rounded-md px-2.5 font-medium transition ${
+                        mode === m ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {m === "smart" ? "Smart" : m === "folders" ? "Folders" : "All"}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               <select
                 value={sort}
@@ -527,19 +873,6 @@ export function HomePage({
 
               <button
                 type="button"
-                onClick={toggleFilenames}
-                className={`flex h-8 w-8 items-center justify-center rounded-lg border transition ${
-                  showFilenames
-                    ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-300"
-                    : "border-zinc-800 bg-zinc-900/80 text-zinc-400 hover:text-white"
-                }`}
-                title={showFilenames ? "Showing raw filenames (click for version tags)" : "Show raw filenames"}
-              >
-                <FileText className="h-4 w-4" />
-              </button>
-
-              <button
-                type="button"
                 onClick={() => setLayout(layout === "grid" ? "list" : "grid")}
                 className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900/80 text-zinc-400 hover:text-white"
                 title={layout === "grid" ? "List view" : "Grid view"}
@@ -552,6 +885,144 @@ export function HomePage({
               </button>
             </div>
           </div>
+
+          {/* Home View Filter (All / Uncategorized) + Groups Strip */}
+          {!path && (
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                className="inline-flex h-7 items-center rounded-lg border border-zinc-800 bg-zinc-900/80 p-0.5 text-xs"
+                title="Default view"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    changeHomeCategory("all");
+                    if (activeGroupId) goTo({ group: "", page: 1 });
+                    else if (page !== 1) goTo({ page: 1 });
+                  }}
+                  className={`rounded-md px-2.5 py-0.5 font-medium transition ${
+                    !activeGroupId && homeCategory === "all"
+                      ? "bg-zinc-800 text-white"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    changeHomeCategory("uncategorized");
+                    if (activeGroupId) goTo({ group: "", page: 1 });
+                    else if (page !== 1) goTo({ page: 1 });
+                  }}
+                  className={`rounded-md px-2.5 py-0.5 font-medium transition ${
+                    !activeGroupId && homeCategory === "uncategorized"
+                      ? "bg-indigo-500/25 text-indigo-200"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  Uncategorized
+                </button>
+              </div>
+
+              <span className="h-4 w-px bg-zinc-800" />
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {groups.map((g) => {
+                  const isActive = activeGroupId === g.id;
+                  return (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() => goTo({ group: isActive ? "" : g.id, page: 1 })}
+                      className={`inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ${
+                        isActive
+                          ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-200"
+                          : "border-zinc-800/90 bg-zinc-900/60 text-zinc-300 hover:border-zinc-700 hover:text-white"
+                      }`}
+                    >
+                      <span className="max-w-[160px] truncate">{g.name}</span>
+                      <span
+                        className={`tabular-nums text-[10px] ${
+                          isActive ? "text-indigo-300/90" : "text-zinc-500"
+                        }`}
+                      >
+                        {g.item_count}
+                      </span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => setGroupFormState({ open: true, group: null })}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-dashed border-zinc-800 px-2.5 text-xs text-zinc-400 transition hover:border-zinc-600 hover:text-zinc-200"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  New
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Active Group Header */}
+          {activeGroupObj && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-800/80 bg-zinc-900/40 px-4 py-3">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-2">
+                  <Layers className="h-4 w-4 shrink-0 text-indigo-400" />
+                  <h2 className="truncate text-sm font-semibold text-white">
+                    {activeGroupObj.name}
+                  </h2>
+                  <span className="rounded-md bg-zinc-800 px-1.5 py-0.5 text-[11px] tabular-nums text-zinc-400">
+                    {activeGroupObj.item_count}
+                  </span>
+                </div>
+                {activeGroupObj.description && (
+                  <p className="truncate text-xs text-zinc-400">{activeGroupObj.description}</p>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setGroupFormState({ open: true, group: activeGroupObj })}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-zinc-800 px-2.5 text-xs text-zinc-300 transition hover:border-zinc-700 hover:text-white"
+                >
+                  <Pencil className="h-3 w-3" />
+                  Rename
+                </button>
+                {confirmDeleteGroup ? (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={deleteGroupMut.isPending}
+                      onClick={() => deleteGroupMut.mutate(activeGroupObj.id)}
+                      className="inline-flex h-7 items-center gap-1 rounded-lg bg-red-500/90 px-2.5 text-xs font-medium text-white hover:bg-red-500"
+                    >
+                      Confirm
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteGroup(false)}
+                      className="inline-flex h-7 items-center rounded-lg border border-zinc-800 px-2 text-xs text-zinc-400 hover:text-white"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteGroup(true)}
+                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-zinc-800 px-2.5 text-xs text-zinc-400 transition hover:border-red-500/40 hover:text-red-300"
+                    title="Delete group"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    Delete
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Bilingual Folder Subtitle + Raw Folder Name */}
           {currentFolder && (
@@ -578,7 +1049,7 @@ export function HomePage({
                       type="text"
                       value={folderTitleInput}
                       onChange={(e) => setFolderTitleInput(e.target.value)}
-                      placeholder="Primary title (e.g. 中文名)"
+                      placeholder="Title"
                       className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-white outline-none focus:border-indigo-500"
                     />
                     <button
@@ -589,7 +1060,7 @@ export function HomePage({
                         setFolderOrigInput(a);
                       }}
                       className="flex h-9 items-center justify-center rounded-lg border border-zinc-800 px-2.5 text-zinc-400 hover:text-white"
-                      title="Swap primary and secondary titles"
+                      title="Swap titles"
                     >
                       <ArrowLeftRight className="h-3.5 w-3.5" />
                     </button>
@@ -597,7 +1068,7 @@ export function HomePage({
                       type="text"
                       value={folderOrigInput}
                       onChange={(e) => setFolderOrigInput(e.target.value)}
-                      placeholder="English / Original title"
+                      placeholder="Original title"
                       className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-white outline-none focus:border-indigo-500"
                     />
                   </div>
@@ -606,7 +1077,7 @@ export function HomePage({
                       type="text"
                       value={folderNoteInput}
                       onChange={(e) => setFolderNoteInput(e.target.value)}
-                      placeholder="Version note (e.g. VCB-Studio 1080p, Extended, Complete)"
+                      placeholder="Version note"
                       className="min-w-[200px] flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-white outline-none focus:border-indigo-500"
                     />
                     <button
@@ -663,15 +1134,26 @@ export function HomePage({
                     key={`f:${entry.data.library_id}:${entry.data.path}`}
                     folder={entry.data}
                     onOpen={openFolder}
-                    showRawFilename={showFilenames}
                     diffTags={collisionDiffs.get(`f:${entry.data.library_id}:${entry.data.path}`)}
+                    isAdmin={isAdmin}
+                    groupCount={
+                      folderMemberships[`${entry.data.library_id}:${entry.data.path}`]?.length ?? 0
+                    }
+                    activeGroup={activeGroupSummary}
+                    onMenuAction={(a) => void handleFolderAction(a)}
                   />
                 ) : (
                   <MediaCard
                     key={`m:${entry.data.id}`}
                     item={entry.data}
-                    showRawFilename={showFilenames}
                     diffTags={collisionDiffs.get(`m:${entry.data.id}`)}
+                    isAdmin={isAdmin}
+                    groupCount={itemMemberships[entry.data.id]?.length ?? 0}
+                    activeGroup={activeGroupSummary}
+                    showOpenFolder={Boolean(
+                      activeGroupId || !activeSource || entry.data.dir_path !== path
+                    )}
+                    onMenuAction={(a) => void handleMediaAction(a)}
                   />
                 )
               )}
@@ -685,60 +1167,77 @@ export function HomePage({
                     const fDiffs = collisionDiffs.get(fKey) ?? [];
                     const fRes = resolutionLabel(entry.data.width, entry.data.height);
                     return (
-                      <button
+                      <div
                         key={`l${fKey}`}
-                        type="button"
-                        onClick={() => openFolder(entry.data)}
-                        title={entry.data.path || entry.data.name}
-                        className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-left transition hover:bg-zinc-900/90"
+                        className="group flex items-center gap-1 rounded-xl px-3 py-2.5 transition hover:bg-zinc-900/90"
                       >
-                        <div className="flex min-w-0 flex-1 items-center gap-3">
-                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-indigo-400">
-                            <Folder className="h-4 w-4" />
+                        <button
+                          type="button"
+                          onClick={() => openFolder(entry.data)}
+                          title={entry.data.path || entry.data.name}
+                          className="flex min-w-0 flex-1 items-center justify-between gap-3 text-left"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-3">
+                            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-indigo-400">
+                              <Folder className="h-4 w-4" />
+                            </div>
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex items-baseline gap-2">
+                                <span className="truncate text-sm font-medium text-zinc-100">
+                                  {entry.data.display_name}
+                                </span>
+                                {entry.data.original_name && (
+                                  <span className="truncate text-xs text-zinc-400">
+                                    {entry.data.original_name}
+                                  </span>
+                                )}
+                                {entry.data.version_note && (
+                                  <span className="shrink-0 text-xs font-medium text-indigo-300/90">
+                                    {entry.data.version_note}
+                                  </span>
+                                )}
+                                {fDiffs.length > 0 && (
+                                  <span className="shrink-0 text-xs font-medium text-amber-300/90">
+                                    {fDiffs.join(" · ")}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="truncate font-mono text-[11px] text-zinc-500">
+                                {entry.data.library_name ? `[${entry.data.library_name}] ` : ""}
+                                {entry.data.path || entry.data.name}
+                              </div>
+                            </div>
                           </div>
-                          <div className="min-w-0 flex-1 space-y-0.5">
-                            <div className="flex items-baseline gap-2">
-                              <span className="truncate text-sm font-medium text-zinc-100">
-                                {entry.data.display_name}
+                          <div className="flex shrink-0 items-center gap-2 text-xs tabular-nums text-zinc-400">
+                            {fRes && (
+                              <span className="hidden rounded bg-zinc-800/90 px-1.5 py-0.5 text-[11px] sm:inline">
+                                {fRes}
                               </span>
-                              {entry.data.original_name && (
-                                <span className="truncate text-xs text-zinc-400">
-                                  {entry.data.original_name}
-                                </span>
-                              )}
-                              {entry.data.version_note && (
-                                <span className="shrink-0 text-xs font-medium text-indigo-300/90">
-                                  {entry.data.version_note}
-                                </span>
-                              )}
-                              {fDiffs.length > 0 && (
-                                <span className="shrink-0 text-xs font-medium text-amber-300/90">
-                                  {fDiffs.join(" · ")}
-                                </span>
-                              )}
-                            </div>
-                            <div className="truncate font-mono text-[11px] text-zinc-500">
-                              {entry.data.library_name ? `[${entry.data.library_name}] ` : ""}
-                              {entry.data.path || entry.data.name}
-                            </div>
+                            )}
+                            {entry.data.total_size > 0 && (
+                              <span className="hidden text-zinc-500 sm:inline">
+                                {formatCompactBytes(entry.data.total_size)}
+                              </span>
+                            )}
+                            <span className="text-xs tabular-nums text-zinc-500">
+                              {entry.data.item_count}
+                            </span>
                           </div>
+                        </button>
+                        <div className="shrink-0 pl-1">
+                          <FolderCardMenu
+                            folder={entry.data}
+                            isAdmin={isAdmin}
+                            groupCount={
+                              folderMemberships[`${entry.data.library_id}:${entry.data.path}`]
+                                ?.length ?? 0
+                            }
+                            activeGroup={activeGroupSummary}
+                            variant="inline"
+                            onAction={(a) => void handleFolderAction(a)}
+                          />
                         </div>
-                        <div className="flex shrink-0 items-center gap-2 text-xs tabular-nums text-zinc-400">
-                          {fRes && (
-                            <span className="hidden rounded bg-zinc-800/90 px-1.5 py-0.5 text-[11px] sm:inline">
-                              {fRes}
-                            </span>
-                          )}
-                          {entry.data.total_size > 0 && (
-                            <span className="hidden text-zinc-500 sm:inline">
-                              {formatCompactBytes(entry.data.total_size)}
-                            </span>
-                          )}
-                          <span className="text-xs tabular-nums text-zinc-500">
-                            {entry.data.item_count}
-                          </span>
-                        </div>
-                      </button>
+                      </div>
                     );
                   })()
                 ) : (
@@ -746,6 +1245,13 @@ export function HomePage({
                     key={`lm:${entry.data.id}`}
                     item={entry.data}
                     diffTags={collisionDiffs.get(`m:${entry.data.id}`)}
+                    isAdmin={isAdmin}
+                    groupCount={itemMemberships[entry.data.id]?.length ?? 0}
+                    activeGroup={activeGroupSummary}
+                    showOpenFolder={Boolean(
+                      activeGroupId || !activeSource || entry.data.dir_path !== path
+                    )}
+                    onMenuAction={(a) => void handleMediaAction(a)}
                   />
                 )
               )}
@@ -762,6 +1268,64 @@ export function HomePage({
           )}
         </div>
       </div>
+
+      {/* Action Modals */}
+      {groupPickerTarget && (
+        <GroupPickerModal
+          target={groupPickerTarget}
+          onClose={() => setGroupPickerTarget(null)}
+          onToast={showToast}
+        />
+      )}
+
+      {groupFormState.open && (
+        <GroupFormModal
+          group={groupFormState.group}
+          onClose={() => setGroupFormState({ open: false, group: null })}
+          onSaved={(saved) => {
+            showToast(groupFormState.group ? "Group updated" : `Created "${saved.name}"`);
+          }}
+        />
+      )}
+
+      {infoItem && (
+        <MediaInfoModal
+          item={infoItem}
+          onClose={() => setInfoItem(null)}
+          onToast={showToast}
+        />
+      )}
+
+      {renameItem && (
+        <ItemRenameModal
+          item={renameItem}
+          onClose={() => setRenameItem(null)}
+          onToast={showToast}
+        />
+      )}
+
+      {renameFolderTarget && (
+        <FolderRenameModal
+          folder={renameFolderTarget}
+          onClose={() => setRenameFolderTarget(null)}
+          onToast={showToast}
+        />
+      )}
+
+      {identifyItem && (
+        <ItemIdentifyModal
+          item={identifyItem}
+          onClose={() => setIdentifyItem(null)}
+          onToast={showToast}
+        />
+      )}
+
+      {/* Lightweight Toast */}
+      {toastMsg && (
+        <div className="pointer-events-none fixed bottom-6 right-6 z-50 rounded-xl border border-zinc-800 bg-zinc-900/95 px-4 py-2.5 text-xs font-medium text-zinc-100 shadow-2xl backdrop-blur">
+          {toastMsg}
+        </div>
+      )}
     </div>
   );
 }

@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   Check,
+  FolderPlus,
   Pencil,
   RotateCcw,
   Search,
@@ -12,6 +13,7 @@ import {
 } from "lucide-react";
 import { api } from "@/api/client";
 import type { MetadataCandidate, User } from "@/api/types";
+import { GroupPickerModal } from "@/components/MediaActionDialogs";
 import { PrismPlayer } from "@/components/PrismPlayer";
 
 export function WatchPage({ itemId }: { itemId: string }) {
@@ -19,6 +21,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
   const user = qc.getQueryData<User>(["me"]);
   const [showIdentify, setShowIdentify] = useState(false);
   const [showNaming, setShowNaming] = useState(false);
+  const [showGroupPicker, setShowGroupPicker] = useState(false);
   const [titleInput, setTitleInput] = useState("");
   const [origTitleInput, setOrigTitleInput] = useState("");
   const [noteInput, setNoteInput] = useState("");
@@ -30,6 +33,11 @@ export function WatchPage({ itemId }: { itemId: string }) {
   const query = useQuery({
     queryKey: ["item", itemId],
     queryFn: () => api.getItem(itemId),
+  });
+
+  const itemGroupsQuery = useQuery({
+    queryKey: ["item-groups", itemId],
+    queryFn: () => api.getItemGroups(itemId),
   });
 
   const matchMut = useMutation({
@@ -98,6 +106,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
           to="/"
           search={{
             source: summary.library_id,
+            group: "",
             path: summary.dir_path,
             mode: "smart",
             sort: "recent",
@@ -115,55 +124,75 @@ export function WatchPage({ itemId }: { itemId: string }) {
           Back
         </Link>
 
-        {user?.role === "admin" && (
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setTitleInput(summary.custom_title ?? summary.display_title);
-                setOrigTitleInput(summary.custom_original_title ?? summary.original_title ?? "");
-                setNoteInput(summary.version_note ?? "");
-                setShowIdentify(false);
-                setShowNaming((v) => !v);
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
-                showNaming
-                  ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-200"
-                  : "border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white"
-              }`}
-            >
-              <Pencil className="h-3.5 w-3.5" />
-              Rename
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setSearchQ(summary.display_title);
-                setShowNaming(false);
-                setShowIdentify((v) => !v);
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
-                showIdentify
-                  ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-200"
-                  : "border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white"
-              }`}
-            >
-              <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-              Identify
-            </button>
-            {summary.meta_status === "matched" && (
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowGroupPicker(true)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
+              (itemGroupsQuery.data?.length ?? 0) > 0
+                ? "border-indigo-500/50 bg-indigo-500/10 text-indigo-200 hover:bg-indigo-500/20"
+                : "border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white"
+            }`}
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+            <span>Group</span>
+            {(itemGroupsQuery.data?.length ?? 0) > 0 && (
+              <span className="rounded bg-indigo-500/25 px-1 text-[10px] font-semibold tabular-nums text-indigo-200">
+                {itemGroupsQuery.data?.length}
+              </span>
+            )}
+          </button>
+
+          {user?.role === "admin" && (
+            <>
               <button
                 type="button"
-                onClick={() => unmatchMut.mutate()}
-                disabled={unmatchMut.isPending}
-                className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 px-2.5 py-1 text-xs text-zinc-400 hover:text-white"
-                title="Clear metadata"
+                onClick={() => {
+                  setTitleInput(summary.custom_title ?? summary.display_title);
+                  setOrigTitleInput(summary.custom_original_title ?? summary.original_title ?? "");
+                  setNoteInput(summary.version_note ?? "");
+                  setShowIdentify(false);
+                  setShowNaming((v) => !v);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
+                  showNaming
+                    ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-200"
+                    : "border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white"
+                }`}
               >
-                <RotateCcw className="h-3.5 w-3.5" />
+                <Pencil className="h-3.5 w-3.5" />
+                Rename
               </button>
-            )}
-          </div>
-        )}
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQ(summary.display_title);
+                  setShowNaming(false);
+                  setShowIdentify((v) => !v);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
+                  showIdentify
+                    ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-200"
+                    : "border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white"
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
+                Identify
+              </button>
+              {summary.meta_status === "matched" && (
+                <button
+                  type="button"
+                  onClick={() => unmatchMut.mutate()}
+                  disabled={unmatchMut.isPending}
+                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 px-2.5 py-1 text-xs text-zinc-400 hover:text-white"
+                  title="Clear metadata"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </>
+          )}
+        </div>
       </div>
 
       <PrismPlayer
@@ -178,7 +207,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
               type="text"
               value={titleInput}
               onChange={(e) => setTitleInput(e.target.value)}
-              placeholder="Primary title (e.g. 中文名)"
+              placeholder="Title"
               className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-white outline-none focus:border-indigo-500"
             />
             <button
@@ -189,7 +218,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
                 setOrigTitleInput(a);
               }}
               className="flex h-9 items-center justify-center rounded-lg border border-zinc-800 px-2.5 text-zinc-400 hover:text-white"
-              title="Swap primary and secondary titles"
+              title="Swap titles"
             >
               <ArrowLeftRight className="h-3.5 w-3.5" />
             </button>
@@ -197,7 +226,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
               type="text"
               value={origTitleInput}
               onChange={(e) => setOrigTitleInput(e.target.value)}
-              placeholder="English / Original title"
+              placeholder="Original title"
               className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-white outline-none focus:border-indigo-500"
             />
           </div>
@@ -206,7 +235,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
               type="text"
               value={noteInput}
               onChange={(e) => setNoteInput(e.target.value)}
-              placeholder="Version note (e.g. Director's Cut, 未删减, 国粤双语)"
+              placeholder="Version note"
               className="min-w-[200px] flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-white outline-none focus:border-indigo-500"
             />
             <button
@@ -324,6 +353,13 @@ export function WatchPage({ itemId }: { itemId: string }) {
           </span>
         )}
       </div>
+
+      {showGroupPicker && (
+        <GroupPickerModal
+          target={{ kind: "item", item: summary }}
+          onClose={() => setShowGroupPicker(false)}
+        />
+      )}
     </div>
   );
 }
