@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import JASSUB from "jassub";
+import type JASSUB from "jassub";
 import { api } from "@/api/client";
 import type { SubtitleStylePrefs, SubtitleTrack } from "@/api/types";
 import { findActivePgsFrame, parsePgsSup, type PgsCueFrame } from "./pgsDecoder";
@@ -79,29 +79,40 @@ export function SubtitleOverlay({
           }));
           if (cancelled) return;
 
+          // Keep fallback CJK font ONLY in lazy `availableFonts` (NOT eager `fonts` array!)
+          // so we don't force-download a 19MB system TTC font upfront on every ASS video.
           const fontsList = [...fontInfo.fonts];
-          if (fontInfo.fallback_url) fontsList.push(fontInfo.fallback_url);
 
-          const instance = new JASSUB({
-            video,
-            subUrl,
-            timeOffset: startOffsetSecs + offsetMs / 1000,
-            workerUrl: "/jassub/worker/worker.js",
-            wasmUrl: "/jassub/wasm/jassub-worker.wasm",
-            modernWasmUrl: "/jassub/wasm/jassub-worker-modern.wasm",
-            wasmWorkerUrl: "/jassub/wasm/jassub-worker.js",
-            modernWasmWorkerUrl: "/jassub/wasm/jassub-worker-modern.js",
-            fonts: fontsList,
-            availableFonts: fontInfo.fallback_url
-              ? { "noto sans cjk sc": fontInfo.fallback_url, sans: fontInfo.fallback_url }
-              : { sans: "/jassub/default.woff2" },
-            defaultFont: fontInfo.fallback_url ? "noto sans cjk sc" : "sans",
-          });
-          if (cancelled) {
-            void instance.destroy().catch(() => {});
-            return;
+          try {
+            const { default: JASSUBCtor } = await import("jassub");
+            if (cancelled) return;
+            const instance = new JASSUBCtor({
+              video,
+              subUrl,
+              timeOffset: startOffsetSecs + offsetMs / 1000,
+              workerUrl: "/jassub/worker/worker.js",
+              wasmUrl: "/jassub/wasm/jassub-worker.wasm",
+              modernWasmUrl: "/jassub/wasm/jassub-worker-modern.wasm",
+              wasmWorkerUrl: "/jassub/wasm/jassub-worker.js",
+              modernWasmWorkerUrl: "/jassub/wasm/jassub-worker-modern.js",
+              fonts: fontsList,
+              availableFonts: fontInfo.fallback_url
+                ? { "noto sans cjk sc": fontInfo.fallback_url, sans: fontInfo.fallback_url }
+                : { sans: "/jassub/default.woff2" },
+              defaultFont: fontInfo.fallback_url ? "noto sans cjk sc" : "sans",
+            });
+            if (cancelled) {
+              void instance.destroy().catch(() => {});
+              return;
+            }
+            jassubRef.current = instance;
+          } catch {
+            // Fallback to plain ASS dialogue cues on mobile browsers lacking OffscreenCanvas/WASM
+            const res = await fetch(subUrl, { credentials: "include" });
+            if (res.ok && !cancelled) {
+              setPrimaryTextCues(parseAssDialogueAsText(await res.text()));
+            }
           }
-          jassubRef.current = instance;
         } else if (kind === "pgs") {
           const res = await fetch(subUrl, { credentials: "include" });
           if (!res.ok) throw new Error("Failed to fetch PGS subtitle");

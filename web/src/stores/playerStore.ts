@@ -1,8 +1,8 @@
 import { create } from "zustand";
 import type { PlaybackPlanResponse, SubtitleStylePrefs } from "@/api/types";
 
-export type AspectMode = "contain" | "cover" | "fill";
 export type DrawerTab = "quality" | "audio" | "subtitles" | "chapters" | null;
+export type LandscapeRotation = 0 | 90 | -90;
 
 export interface QualityPreset {
   id: string;
@@ -37,9 +37,9 @@ interface PlayerState {
   muted: boolean;
   brightness: number;
   playbackRate: number;
-  aspectMode: AspectMode;
   locked: boolean;
   viewportFullscreen: boolean;
+  landscapeRotation: LandscapeRotation;
   controlsVisible: boolean;
   showStats: boolean;
   activeDrawer: DrawerTab;
@@ -61,9 +61,9 @@ interface PlayerState {
   setMuted: (muted: boolean) => void;
   setBrightness: (brightness: number) => void;
   setPlaybackRate: (rate: number) => void;
-  cycleAspectMode: () => void;
   setLocked: (locked: boolean) => void;
   setViewportFullscreen: (v: boolean) => void;
+  setLandscapeRotation: (rot: LandscapeRotation) => void;
   setControlsVisible: (v: boolean) => void;
   setShowStats: (v: boolean) => void;
   setActiveDrawer: (tab: DrawerTab) => void;
@@ -89,9 +89,9 @@ export const usePlayerStore = create<PlayerState>((set) => ({
   muted: false,
   brightness: 1,
   playbackRate: 1,
-  aspectMode: "contain",
   locked: false,
   viewportFullscreen: false,
+  landscapeRotation: 0,
   controlsVisible: true,
   showStats: false,
   activeDrawer: null,
@@ -112,13 +112,9 @@ export const usePlayerStore = create<PlayerState>((set) => ({
   setMuted: (muted) => set({ muted }),
   setBrightness: (brightness) => set({ brightness: Math.max(0.2, Math.min(1, brightness)) }),
   setPlaybackRate: (playbackRate) => set({ playbackRate }),
-  cycleAspectMode: () =>
-    set((s) => ({
-      aspectMode:
-        s.aspectMode === "contain" ? "cover" : s.aspectMode === "cover" ? "fill" : "contain",
-    })),
   setLocked: (locked) => set({ locked }),
   setViewportFullscreen: (viewportFullscreen) => set({ viewportFullscreen }),
+  setLandscapeRotation: (landscapeRotation) => set({ landscapeRotation }),
   setControlsVisible: (controlsVisible) => set({ controlsVisible }),
   setShowStats: (showStats) => set({ showStats }),
   setActiveDrawer: (activeDrawer) => set({ activeDrawer }),
@@ -142,6 +138,7 @@ export const usePlayerStore = create<PlayerState>((set) => ({
       playbackRate: 1,
       locked: false,
       viewportFullscreen: false,
+      landscapeRotation: 0,
       controlsVisible: true,
       activeDrawer: null,
       errorMessage: null,

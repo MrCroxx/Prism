@@ -238,12 +238,32 @@ export const api = {
     }),
 };
 
+/** Detects iOS / iPadOS devices (all iOS browsers run on Apple WebKit). */
+export function isIosDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent;
+  return (
+    /iPad|iPhone|iPod/.test(ua) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
+
+/** Detects coarse-pointer / touch-primary devices (phones & tablets). */
+export function isTouchDevice(): boolean {
+  if (typeof window === "undefined") return false;
+  return (
+    "ontouchstart" in window ||
+    navigator.maxTouchPoints > 0 ||
+    window.matchMedia?.("(pointer: coarse)").matches
+  );
+}
+
 /** Probes real browser codec & HDR capabilities so Safari/mobile gets optimal Remux vs Transcode. */
 export function detectClientCapabilities(): ClientCapabilities {
   const ua = navigator.userAgent;
-  const isSafari =
-    /^((?!chrome|android|crios|fxios).)*safari/i.test(ua) ||
-    (/iPad|iPhone|iPod/.test(ua) && !/CriOS|FxiOS/.test(ua));
+  // All iOS browsers (Safari, Chrome CriOS, Firefox FxiOS, PWA, WebViews) share Apple WebKit
+  const isIos = isIosDevice();
+  const isSafari = isIos || /^((?!chrome|android|crios|fxios).)*safari/i.test(ua);
 
   const video = document.createElement("video");
   const mse =
@@ -263,7 +283,7 @@ export function detectClientCapabilities(): ClientCapabilities {
     canCodec('video/mp4; codecs="hvc1.1.6.L120.90"') ||
     canCodec('video/mp4; codecs="hvc1.2.4.L153.B0"');
   const supportsAv1 = canCodec('video/mp4; codecs="av01.0.08M.08"');
-  const supportsOpus = canCodec('audio/webm; codecs="opus"');
+  const supportsOpus = !isSafari && canCodec('audio/webm; codecs="opus"');
   const supportsHdr10 =
     typeof window !== "undefined" &&
     typeof window.matchMedia === "function" &&

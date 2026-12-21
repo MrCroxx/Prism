@@ -104,16 +104,55 @@ pub fn decide_playback(
         reasons.push(format!("Container '{container}' requires fMP4/HLS remux"));
     }
 
+    // Inspect primary video stream pixel format / profile (10-bit H.264 High 10 and 4:2:2/4:4:4
+    // chroma subsampling cannot be hardware-decoded by mobile Safari / Chrome browsers).
+    let primary_video = detail
+        .streams
+        .iter()
+        .find(|s| s.codec_type == "video" && s.codec_name != "mjpeg" && s.codec_name != "png");
+    let video_pix_fmt = primary_video
+        .and_then(|s| s.pix_fmt.as_deref())
+        .unwrap_or("")
+        .to_lowercase();
+    let video_profile = primary_video
+        .and_then(|s| s.profile.as_deref())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let is_high_chroma = video_pix_fmt.contains("422")
+        || video_pix_fmt.contains("444")
+        || video_profile.contains("4:2:2")
+        || video_profile.contains("4:4:4");
+    let is_h264_high_bitdepth = video_codec == "h264"
+        && (video_pix_fmt.contains("10")
+            || video_pix_fmt.contains("12")
+            || video_profile.contains("high 10")
+            || video_profile.contains("10"));
+
     // Check video codec support
-    let video_codec_ok = match video_codec.as_str() {
-        "h264" => true,
-        "hevc" | "h265" => caps.supports_hevc,
-        "av1" => caps.supports_av1,
-        "vp9" => !caps.is_safari,
-        _ => false,
+    let video_codec_ok = if is_high_chroma || is_h264_high_bitdepth {
+        false
+    } else {
+        match video_codec.as_str() {
+            "h264" => true,
+            "hevc" | "h265" => caps.supports_hevc,
+            "av1" => caps.supports_av1,
+            "vp9" => !caps.is_safari,
+            _ => false,
+        }
     };
     if !video_codec_ok {
-        reasons.push(format!("Client does not natively decode '{video_codec}'"));
+        if is_h264_high_bitdepth {
+            reasons.push(format!(
+                "H.264 10-bit ({video_pix_fmt}) requires 8-bit transcode for browser compatibility"
+            ));
+        } else if is_high_chroma {
+            reasons.push(format!(
+                "Chroma format ({video_pix_fmt}) requires 4:2:0 transcode for hardware decode"
+            ));
+        } else {
+            reasons.push(format!("Client does not natively decode '{video_codec}'"));
+        }
     }
 
     // Check HDR compatibility
@@ -254,5 +293,143 @@ pub fn decide_playback(
         hw_backend: hw.active_backend,
         selected_audio_stream: selected_audio.map(|a| a.index),
         reasons,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prism_core::models::{MediaItemSummary, MediaStreamInfo, MetaStatus};
+
+    fn sample_hw() -> HardwareProfile {
+        HardwareProfile {
+            ffmpeg_version: "test".to_string(),
+            cpu_threads: 4,
+            requested_mode: "cpu".to_string(),
+            active_backend: HwBackend::Cpu,
+            active_device: None,
+            backends: vec![],
+        }
+    }
+
+    fn sample_detail(video_codec: &str, pix_fmt: Option<&str>, profile: Option<&str>) -> MediaItemDetail {
+        MediaItemDetail {
+            summary: MediaItemSummary {
+                id: "item-1".to_string(),
+                library_id: "lib-1".to_string(),
+                library_name: Some("Anime".to_string()),
+                rel_path: "ep1.mkv".to_string(),
+                dir_path: "".to_string(),
+                file_name: "ep1.mkv".to_string(),
+                is_bluray: false,
+                file_size: 1_000_000,
+                duration_ms: Some(1_440_000),
+                width: Some(1920),
+                height: Some(1080),
+                video_codec: Some(video_codec.to_string()),
+                audio_codec: Some("aac".to_string()),
+                hdr_format: None,
+                container: Some("matroska".to_string()),
+                meta_status: MetaStatus::Unmatched,
+                display_title: "Episode 1".to_string(),
+                original_title: None,
+                custom_title: None,
+                custom_original_title: None,
+                version_note: None,
+                version_tags: vec![],
+                year: None,
+                has_thumb: false,
+                has_poster: false,
+                progress: None,
+            },
+            bitrate: Some(5_000_000),
+            overview: None,
+            has_backdrop: false,
+            streams: vec![
+                MediaStreamInfo {
+                    index: 0,
+                    codec_type: "video".to_string(),
+                    codec_name: video_codec.to_string(),
+                    profile: profile.map(String::from),
+                    language: None,
+                    title: None,
+                    width: Some(1920),
+                    height: Some(1080),
+                    channels: None,
+                    channel_layout: None,
+                    bit_rate: None,
+                    pix_fmt: pix_fmt.map(String::from),
+                    color_transfer: None,
+                    color_primaries: None,
+                    is_default: true,
+                    is_forced: false,
+                },
+                MediaStreamInfo {
+                    index: 1,
+                    codec_type: "audio".to_string(),
+                    codec_name: "aac".to_string(),
+                    profile: None,
+                    language: Some("jpn".to_string()),
+                    title: None,
+                    width: None,
+                    height: None,
+                    channels: Some(2),
+                    channel_layout: Some("stereo".to_string()),
+                    bit_rate: None,
+                    pix_fmt: None,
+                    color_transfer: None,
+                    color_primaries: None,
+                    is_default: true,
+                    is_forced: false,
+                },
+            ],
+            chapters: vec![],
+            subtitles: vec![],
+            candidates: vec![],
+            next_item_id: None,
+        }
+    }
+
+    fn ios_caps() -> ClientCapabilities {
+        ClientCapabilities {
+            is_safari: true,
+            supports_hevc: true,
+            supports_av1: false,
+            supports_hdr10: true,
+            supports_opus: false,
+            max_bitrate_bps: None,
+            max_height: None,
+            audio_stream_index: None,
+            start_time_secs: None,
+            force_transcode: false,
+        }
+    }
+
+    #[test]
+    fn h264_10bit_anime_forces_transcode_instead_of_remux() {
+        let detail = sample_detail("h264", Some("yuv420p10le"), Some("High 10"));
+        let decision = decide_playback(&detail, &ios_caps(), &sample_hw());
+        assert_eq!(decision.play_method, PlayMethod::Transcode);
+        assert!(!decision.video_copy);
+    }
+
+    #[test]
+    fn h264_8bit_mkv_uses_direct_stream_remux() {
+        let detail = sample_detail("h264", Some("yuv420p"), Some("High"));
+        let decision = decide_playback(&detail, &ios_caps(), &sample_hw());
+        assert_eq!(decision.play_method, PlayMethod::DirectStream);
+        assert!(decision.video_copy);
+    }
+
+    #[test]
+    fn hevc_444_forces_transcode_while_hevc_10bit_420_remuxes() {
+        let detail_444 = sample_detail("hevc", Some("yuv444p10le"), Some("Rext"));
+        let dec_444 = decide_playback(&detail_444, &ios_caps(), &sample_hw());
+        assert_eq!(dec_444.play_method, PlayMethod::Transcode);
+
+        let detail_420 = sample_detail("hevc", Some("yuv420p10le"), Some("Main 10"));
+        let dec_420 = decide_playback(&detail_420, &ios_caps(), &sample_hw());
+        assert_eq!(dec_420.play_method, PlayMethod::DirectStream);
+        assert!(dec_420.video_copy);
     }
 }
