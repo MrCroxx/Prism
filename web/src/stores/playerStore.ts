@@ -1,0 +1,155 @@
+import { create } from "zustand";
+import type { PlaybackPlanResponse, SubtitleStylePrefs } from "@/api/types";
+
+export type AspectMode = "contain" | "cover" | "fill";
+export type DrawerTab = "quality" | "audio" | "subtitles" | "chapters" | null;
+
+export interface QualityPreset {
+  id: string;
+  label: string;
+  maxHeight: number | null;
+  maxBitrateBps: number | null;
+}
+
+export const QUALITY_PRESETS: QualityPreset[] = [
+  { id: "auto", label: "Auto / Original", maxHeight: null, maxBitrateBps: null },
+  { id: "1080p-12m", label: "1080p · 12 Mbps", maxHeight: 1080, maxBitrateBps: 12_000_000 },
+  { id: "1080p-6m", label: "1080p · 6 Mbps", maxHeight: 1080, maxBitrateBps: 6_000_000 },
+  { id: "720p-3m", label: "720p · 3 Mbps", maxHeight: 720, maxBitrateBps: 3_000_000 },
+  { id: "480p-1.5m", label: "480p · 1.5 Mbps", maxHeight: 480, maxBitrateBps: 1_500_000 },
+];
+
+export const DEFAULT_SUBTITLE_STYLE: SubtitleStylePrefs = {
+  fontSizePx: 22,
+  color: "#ffffff",
+  bgOpacity: 0.45,
+  bottomMarginPx: 44,
+  outline: true,
+};
+
+interface PlayerState {
+  playing: boolean;
+  buffering: boolean;
+  currentTime: number;
+  duration: number;
+  bufferedEnd: number;
+  volume: number;
+  muted: boolean;
+  brightness: number;
+  playbackRate: number;
+  aspectMode: AspectMode;
+  locked: boolean;
+  viewportFullscreen: boolean;
+  controlsVisible: boolean;
+  showStats: boolean;
+  activeDrawer: DrawerTab;
+  errorMessage: string | null;
+
+  // Server playback plan & track selection
+  plan: PlaybackPlanResponse | null;
+  qualityId: string;
+  selectedAudioIndex: number | null;
+  primarySubId: string | null;
+  secondarySubId: string | null;
+  subtitleOffsetMs: number;
+  subtitleStyle: SubtitleStylePrefs;
+
+  setPlaying: (v: boolean) => void;
+  setBuffering: (v: boolean) => void;
+  setTime: (currentTime: number, duration: number, bufferedEnd: number) => void;
+  setVolume: (volume: number) => void;
+  setMuted: (muted: boolean) => void;
+  setBrightness: (brightness: number) => void;
+  setPlaybackRate: (rate: number) => void;
+  cycleAspectMode: () => void;
+  setLocked: (locked: boolean) => void;
+  setViewportFullscreen: (v: boolean) => void;
+  setControlsVisible: (v: boolean) => void;
+  setShowStats: (v: boolean) => void;
+  setActiveDrawer: (tab: DrawerTab) => void;
+  setErrorMessage: (msg: string | null) => void;
+
+  setPlan: (plan: PlaybackPlanResponse | null) => void;
+  setQualityId: (id: string) => void;
+  setSelectedAudioIndex: (idx: number | null) => void;
+  setPrimarySubId: (id: string | null) => void;
+  setSecondarySubId: (id: string | null) => void;
+  setSubtitleOffsetMs: (ms: number) => void;
+  setSubtitleStyle: (patch: Partial<SubtitleStylePrefs>) => void;
+  resetForNewItem: () => void;
+}
+
+export const usePlayerStore = create<PlayerState>((set) => ({
+  playing: false,
+  buffering: false,
+  currentTime: 0,
+  duration: 0,
+  bufferedEnd: 0,
+  volume: 1,
+  muted: false,
+  brightness: 1,
+  playbackRate: 1,
+  aspectMode: "contain",
+  locked: false,
+  viewportFullscreen: false,
+  controlsVisible: true,
+  showStats: false,
+  activeDrawer: null,
+  errorMessage: null,
+
+  plan: null,
+  qualityId: "auto",
+  selectedAudioIndex: null,
+  primarySubId: null,
+  secondarySubId: null,
+  subtitleOffsetMs: 0,
+  subtitleStyle: DEFAULT_SUBTITLE_STYLE,
+
+  setPlaying: (playing) => set({ playing }),
+  setBuffering: (buffering) => set({ buffering }),
+  setTime: (currentTime, duration, bufferedEnd) => set({ currentTime, duration, bufferedEnd }),
+  setVolume: (volume) => set({ volume: Math.max(0, Math.min(1, volume)) }),
+  setMuted: (muted) => set({ muted }),
+  setBrightness: (brightness) => set({ brightness: Math.max(0.2, Math.min(1, brightness)) }),
+  setPlaybackRate: (playbackRate) => set({ playbackRate }),
+  cycleAspectMode: () =>
+    set((s) => ({
+      aspectMode:
+        s.aspectMode === "contain" ? "cover" : s.aspectMode === "cover" ? "fill" : "contain",
+    })),
+  setLocked: (locked) => set({ locked }),
+  setViewportFullscreen: (viewportFullscreen) => set({ viewportFullscreen }),
+  setControlsVisible: (controlsVisible) => set({ controlsVisible }),
+  setShowStats: (showStats) => set({ showStats }),
+  setActiveDrawer: (activeDrawer) => set({ activeDrawer }),
+  setErrorMessage: (errorMessage) => set({ errorMessage }),
+
+  setPlan: (plan) => set({ plan }),
+  setQualityId: (qualityId) => set({ qualityId }),
+  setSelectedAudioIndex: (selectedAudioIndex) => set({ selectedAudioIndex }),
+  setPrimarySubId: (primarySubId) => set({ primarySubId }),
+  setSecondarySubId: (secondarySubId) => set({ secondarySubId }),
+  setSubtitleOffsetMs: (subtitleOffsetMs) => set({ subtitleOffsetMs }),
+  setSubtitleStyle: (patch) =>
+    set((s) => ({ subtitleStyle: { ...s.subtitleStyle, ...patch } })),
+  resetForNewItem: () =>
+    set({
+      playing: false,
+      buffering: true,
+      currentTime: 0,
+      duration: 0,
+      bufferedEnd: 0,
+      playbackRate: 1,
+      locked: false,
+      viewportFullscreen: false,
+      controlsVisible: true,
+      activeDrawer: null,
+      errorMessage: null,
+      plan: null,
+      qualityId: "auto",
+      selectedAudioIndex: null,
+      primarySubId: null,
+      secondarySubId: null,
+      subtitleOffsetMs: 0,
+    }),
+}));

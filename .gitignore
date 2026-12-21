@@ -1,0 +1,32 @@
+# Rust build artifacts
+/target
+
+# Frontend build & dependencies
+web/node_modules
+web/dist
+web/.vite
+web/.tanstack
+*.tsbuildinfo
+
+# Local dev data, databases & caches
+.prism-data/
+.prism-cache/
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Local environment, secrets & personal compose overrides
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secret.key
+docker-compose.override.yml
+docker-compose.override.yaml
+
+# OS & IDE
+.DS_Store
+.vscode/
+.idea/

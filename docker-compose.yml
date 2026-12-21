@@ -1,0 +1,47 @@
+services:
+  prism:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: prism:latest
+    container_name: prism
+    restart: unless-stopped
+    ports:
+      - "${PRISM_PORT:-8096}:8096"
+    environment:
+      - PRISM_BIND=[::]:8096
+      - PRISM_DATA_DIR=/data
+      - PRISM_CACHE_DIR=/cache
+      - PRISM_WEB_DIR=/app/web
+      # Zero-config hardware acceleration: auto | nvenc | vaapi | qsv | cpu
+      - PRISM_HW_ACCEL=auto
+      # Optional: bypass login on trusted LAN / VPN CIDRs (use network_mode: host for real client IPs)
+      # - PRISM_AUTH_BYPASS_CIDRS=127.0.0.0/8,::1/128,192.168.1.0/24,100.64.0.0/10
+      # Optional: set initial admin password when auto-bootstrapping with auth bypass
+      # - PRISM_ADMIN_PASSWORD=change-me
+      # Optional: persistent JWT secret (auto-generated into /data/secret.key if unset)
+      # - PRISM_JWT_SECRET=change-me
+      - TZ=UTC
+    volumes:
+      # Dedicated persistent volume for SQLite DB, metadata, posters, thumbnails, and subtitle cache
+      - prism-data:/data
+      # Mount your media directories strictly read-only — Prism never writes into media mounts
+      # - /path/to/movies:/media/movies:ro
+      # - /path/to/tv:/media/tv:ro
+    tmpfs:
+      # Transcode segments live in RAM to avoid SSD wear and speed up HLS seeking
+      - /cache:size=4G,mode=0755
+    # --- Optional: VA-API / Intel QSV / AMD iGPU passthrough ---
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # --- Optional: NVIDIA GPU passthrough (requires nvidia-container-toolkit on host) ---
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu, video, compute]
+
+volumes:
+  prism-data:

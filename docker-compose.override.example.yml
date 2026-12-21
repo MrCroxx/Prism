@@ -1,0 +1,20 @@
+# Copy this file to `docker-compose.override.yml` (gitignored) to configure your
+# local read-only media mounts, optional LAN/VPN auth bypass, or GPU passthrough.
+
+services:
+  prism:
+    # Optional: override host port
+    # ports:
+    #   - "8096:8096"
+    # Optional: use host networking if enabling CIDR auth bypass so Prism sees real client IPs
+    # network_mode: host
+    environment:
+      - TZ=UTC
+      # Optional: trust specific LAN / VPN CIDRs to bypass login
+      # - PRISM_AUTH_BYPASS_CIDRS=127.0.0.0/8,::1/128,192.168.1.0/24,100.64.0.0/10
+      # Optional: set initial admin password when bootstrapping with auth bypass
+      # - PRISM_ADMIN_PASSWORD=change-me
+    volumes:
+      # Mount your media directories strictly read-only
+      - /path/to/movies:/media/movies:ro
+      - /path/to/tv:/media/tv:ro

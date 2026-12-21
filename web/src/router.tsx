@@ -1,0 +1,294 @@
+import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Link,
+  Outlet,
+} from "@tanstack/react-router";
+import { Activity, Film, Loader2, LogOut, Settings, Users } from "lucide-react";
+import { api } from "@/api/client";
+import type { JobRecord } from "@/api/types";
+import { AdminPage, JobRow } from "@/pages/AdminPage";
+import { AuthPage } from "@/pages/AuthPage";
+import { HomePage, type BrowseMode, type SortKey } from "@/pages/HomePage";
+import { WatchPage } from "@/pages/WatchPage";
+
+function AppShell() {
+  const qc = useQueryClient();
+  const [showSwitchLogin, setShowSwitchLogin] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
+
+  const authStatus = useQuery({
+    queryKey: ["auth-status"],
+    queryFn: api.authStatus,
+    retry: false,
+  });
+
+  const meQuery = useQuery({
+    queryKey: ["me"],
+    queryFn: api.me,
+    enabled: authStatus.data?.needs_setup === false,
+    retry: false,
+  });
+
+  const jobsQuery = useQuery({
+    queryKey: ["jobs"],
+    queryFn: api.listJobs,
+    enabled: Boolean(meQuery.data),
+    refetchInterval: 10_000,
+  });
+
+  // Live SSE updates for background job queue
+  useEffect(() => {
+    if (!meQuery.data) return;
+    const es = new EventSource("/api/v1/events", { withCredentials: true });
+    es.addEventListener("job", (evt) => {
+      try {
+        const updated = JSON.parse((evt as MessageEvent<string>).data) as JobRecord;
+        qc.setQueryData<JobRecord[]>(["jobs"], (prev) => {
+          const list = prev ? [...prev] : [];
+          const idx = list.findIndex((j) => j.id === updated.id);
+          if (idx >= 0) list[idx] = updated;
+          else list.unshift(updated);
+          return list.slice(0, 30);
+        });
+        if (updated.status === "completed") {
+          void qc.invalidateQueries({ queryKey: ["libraries"] });
+          void qc.invalidateQueries({ queryKey: ["browse"] });
+          void qc.invalidateQueries({ queryKey: ["folder-tree"] });
+        }
+      } catch {
+        // ignore malformed event
+      }
+    });
+    return () => es.close();
+  }, [meQuery.data, qc]);
+
+  if (authStatus.isLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-zinc-950 text-sm text-zinc-500">
+        Connecting...
+      </div>
+    );
+  }
+
+  if (authStatus.data?.needs_setup) {
+    return <AuthPage needsSetup={true} />;
+  }
+
+  if (meQuery.isLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-zinc-950 text-sm text-zinc-500">
+        Loading...
+      </div>
+    );
+  }
+
+  const user = meQuery.data;
+  if (!user || showSwitchLogin) {
+    return (
+      <AuthPage
+        needsSetup={false}
+        onSuccess={() => setShowSwitchLogin(false)}
+        onCancel={user ? () => setShowSwitchLogin(false) : undefined}
+      />
+    );
+  }
+
+  const jobs = jobsQuery.data ?? [];
+  const runningJob = jobs.find((j) => j.status === "running");
+  const activeCount = jobs.filter((j) => j.status === "running" || j.status === "queued").length;
+
+  return (
+    <div className="min-h-screen bg-zinc-950 text-zinc-100">
+      <header className="sticky top-0 z-30 border-b border-zinc-800/70 bg-zinc-950/85 backdrop-blur safe-top">
+        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-4">
+          <Link
+            to="/"
+            search={{ source: "", path: "", mode: "smart", sort: "recent", page: 1 }}
+            className="flex items-center gap-2 font-semibold text-white"
+          >
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-500/20 text-indigo-400">
+              <Film className="h-4 w-4" />
+            </div>
+            <span className="tracking-tight">Prism</span>
+          </Link>
+
+          <div className="relative flex items-center gap-1.5 sm:gap-2">
+            {/* Live Background Queue Pill */}
+            <button
+              type="button"
+              onClick={() => setQueueOpen((v) => !v)}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition ${
+                activeCount > 0
+                  ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-200"
+                  : "border-zinc-800 text-zinc-400 hover:text-white"
+              }`}
+              title="Task queue"
+            >
+              {activeCount > 0 ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                  <span className="hidden max-w-[140px] truncate sm:inline">
+                    {runningJob
+                      ? `${runningJob.kind} ${runningJob.library_name}${
+                          runningJob.progress_total > 0
+                            ? ` · ${Math.round((runningJob.progress_current / runningJob.progress_total) * 100)}%`
+                            : ""
+                        }`
+                      : `${activeCount} queued`}
+                  </span>
+                  <span className="sm:hidden tabular-nums">{activeCount}</span>
+                </>
+              ) : (
+                <Activity className="h-3.5 w-3.5" />
+              )}
+            </button>
+
+            {queueOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-30"
+                  onClick={() => setQueueOpen(false)}
+                />
+                <div className="absolute right-0 top-10 z-40 w-80 max-w-[90vw] overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950/95 shadow-2xl backdrop-blur">
+                  <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-2.5 text-xs">
+                    <span className="font-semibold text-white">Task Queue</span>
+                    {user.role === "admin" && (
+                      <Link
+                        to="/admin"
+                        onClick={() => setQueueOpen(false)}
+                        className="text-indigo-400 hover:underline"
+                      >
+                        Manage
+                      </Link>
+                    )}
+                  </div>
+                  <div className="max-h-72 divide-y divide-zinc-900 overflow-y-auto">
+                    {jobs.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-zinc-500">Idle</div>
+                    ) : (
+                      jobs.slice(0, 8).map((job) => <JobRow key={job.id} job={job} />)
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {user.role === "admin" && (
+              <Link
+                to="/admin"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-white"
+                title="Settings"
+              >
+                <Settings className="h-3.5 w-3.5" />
+              </Link>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowSwitchLogin(true)}
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-800 text-zinc-400 hover:text-white"
+              title={`Switch user (${user.username})`}
+            >
+              <Users className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={async () => {
+                await api.logout();
+                qc.clear();
+                await qc.invalidateQueries({ queryKey: ["auth-status"] });
+                await qc.invalidateQueries({ queryKey: ["me"] });
+              }}
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-800 text-zinc-400 hover:text-white"
+              title="Sign out"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-7xl px-4 py-6 safe-bottom">
+        <Outlet />
+      </main>
+    </div>
+  );
+}
+
+const rootRoute = createRootRoute({
+  component: AppShell,
+});
+
+function parseBrowseSearch(search: Record<string, unknown>) {
+  return {
+    source: typeof search.source === "string" ? search.source : "",
+    path: typeof search.path === "string" ? search.path : "",
+    mode:
+      search.mode === "folders" || search.mode === "flat"
+        ? (search.mode as BrowseMode)
+        : ("smart" as BrowseMode),
+    sort:
+      search.sort === "name" || search.sort === "size" || search.sort === "duration"
+        ? (search.sort as SortKey)
+        : ("recent" as SortKey),
+    page:
+      typeof search.page === "number" && Number.isFinite(search.page) && search.page >= 1
+        ? Math.floor(search.page)
+        : typeof search.page === "string" && Number(search.page) >= 1
+          ? Math.floor(Number(search.page))
+          : 1,
+  };
+}
+
+const indexRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/",
+  validateSearch: parseBrowseSearch,
+  component: function IndexRouteComponent() {
+    const { source, path, mode, sort, page } = indexRoute.useSearch();
+    return <HomePage source={source} path={path} mode={mode} sort={sort} page={page} />;
+  },
+});
+
+const libraryRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/libraries/$libraryId",
+  validateSearch: parseBrowseSearch,
+  component: function LibraryRouteComponent() {
+    const { libraryId } = libraryRoute.useParams();
+    const { path, mode, sort, page } = libraryRoute.useSearch();
+    return <HomePage source={libraryId} path={path} mode={mode} sort={sort} page={page} />;
+  },
+});
+
+const watchRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/watch/$itemId",
+  component: function WatchRouteComponent() {
+    const { itemId } = watchRoute.useParams();
+    return <WatchPage itemId={itemId} />;
+  },
+});
+
+const adminRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/admin",
+  component: function AdminRouteComponent() {
+    return <AdminPage />;
+  },
+});
+
+const routeTree = rootRoute.addChildren([indexRoute, libraryRoute, watchRoute, adminRoute]);
+
+export const router = createRouter({ routeTree });
+
+declare module "@tanstack/react-router" {
+  interface Register {
+    router: typeof router;
+  }
+}
