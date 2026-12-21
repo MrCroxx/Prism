@@ -1,6 +1,12 @@
-# Prism
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="Prism Logo" width="88" height="88" />
+</p>
 
-A modern, Docker-first, self-hosted media server built with **Rust** and **React + TypeScript**.
+<h1 align="center">Prism</h1>
+
+<p align="center">
+  A modern, Docker-first, self-hosted media server built with <strong>Rust</strong> and <strong>React + TypeScript</strong>.
+</p>
 
 ## Highlights
 

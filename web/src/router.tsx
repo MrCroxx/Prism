@@ -7,9 +7,10 @@ import {
   Link,
   Outlet,
 } from "@tanstack/react-router";
-import { Activity, Film, Loader2, LogOut, Settings, Users } from "lucide-react";
+import { Activity, Loader2, LogOut, Settings, Users } from "lucide-react";
 import { api } from "@/api/client";
 import type { JobRecord } from "@/api/types";
+import { PrismLogo } from "@/components/PrismLogo";
 import { AdminPage, JobRow } from "@/pages/AdminPage";
 import { AuthPage } from "@/pages/AuthPage";
 import { HomePage, type BrowseMode, type SortKey } from "@/pages/HomePage";
@@ -110,8 +111,8 @@ function AppShell() {
             search={{ source: "", path: "", mode: "smart", sort: "recent", page: 1 }}
             className="flex items-center gap-2 font-semibold text-white"
           >
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-500/20 text-indigo-400">
-              <Film className="h-4 w-4" />
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-zinc-900 ring-1 ring-white/10">
+              <PrismLogo className="h-4.5 w-4.5" />
             </div>
             <span className="tracking-tight">Prism</span>
           </Link>
