@@ -5,11 +5,20 @@ export interface TextCue {
 }
 
 /**
- * Unified SRT & WebVTT parser for Prism's custom subtitle overlay.
+ * Unified SRT, WebVTT, MicroDVD (`.sub`), and SubViewer (`.sub`) parser for Prism's custom overlay.
  * Bypasses inconsistent browser native `::cue` rendering on Safari / iOS / Android.
  */
 export function parseTextSubtitles(raw: string): TextCue[] {
   const cleaned = raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+
+  // Detect MicroDVD `.sub` (`{startFrame}{endFrame}Line1|Line2`)
+  const microDvd = tryParseMicroDvd(cleaned);
+  if (microDvd.length > 0) return microDvd;
+
+  // Detect SubViewer `.sub` (`00:01:02.50,00:01:05.00\nLine1[br]Line2`)
+  const subViewer = tryParseSubViewer(cleaned);
+  if (subViewer.length > 0) return subViewer;
+
   const blocks = cleaned.split(/\n{2,}/);
   const cues: TextCue[] = [];
 
@@ -43,6 +52,89 @@ export function parseTextSubtitles(raw: string): TextCue[] {
       .replace(/\{[^}]+\}/g, "")
       .trim();
 
+    if (text) {
+      cues.push({ startSec, endSec, text });
+    }
+  }
+
+  cues.sort((a, b) => a.startSec - b.startSec);
+  return cues;
+}
+
+function tryParseMicroDvd(cleaned: string): TextCue[] {
+  const lines = cleaned.split("\n");
+  let fps = 23.976;
+  const cues: TextCue[] = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line.startsWith("{")) continue;
+    const m = line.match(/^\{(\d+)\}\{(\d+)\}(.*)$/);
+    if (!m) continue;
+
+    const startFrame = Number(m[1]);
+    const endFrame = Number(m[2]);
+    const body = m[3].trim();
+
+    // Optional FPS declaration on first cue: `{1}{1}25.000`
+    if (cues.length === 0 && startFrame <= 1 && endFrame <= 1) {
+      const parsedFps = Number(body);
+      if (Number.isFinite(parsedFps) && parsedFps >= 10 && parsedFps <= 120) {
+        fps = parsedFps;
+        continue;
+      }
+    }
+
+    if (endFrame <= startFrame) continue;
+    const text = body
+      .replace(/\{[^}]*\}/g, "")
+      .replace(/\|/g, "\n")
+      .trim();
+    if (text) {
+      cues.push({
+        startSec: startFrame / fps,
+        endSec: endFrame / fps,
+        text,
+      });
+    }
+  }
+
+  cues.sort((a, b) => a.startSec - b.startSec);
+  return cues;
+}
+
+function tryParseSubViewer(cleaned: string): TextCue[] {
+  const cues: TextCue[] = [];
+  for (const block of cleaned.split(/\n{2,}/)) {
+    const lines = block
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    if (lines.length < 2) continue;
+
+    let tsIdx = -1;
+    let startSec: number | null = null;
+    let endSec: number | null = null;
+    for (let i = 0; i < lines.length; i++) {
+      const comma = lines[i].indexOf(",");
+      if (comma <= 0 || lines[i].includes("-->")) continue;
+      const a = parseTimestamp(lines[i].slice(0, comma).trim());
+      const b = parseTimestamp(lines[i].slice(comma + 1).trim());
+      if (a !== null && b !== null && b > a) {
+        tsIdx = i;
+        startSec = a;
+        endSec = b;
+        break;
+      }
+    }
+    if (tsIdx < 0 || startSec === null || endSec === null) continue;
+
+    const text = lines
+      .slice(tsIdx + 1)
+      .join("\n")
+      .replace(/\[br\]/gi, "\n")
+      .replace(/<[^>]+>/g, "")
+      .trim();
     if (text) {
       cues.push({ startSec, endSec, text });
     }

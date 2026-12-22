@@ -515,6 +515,33 @@ impl Database {
             id
         };
 
+        // Preserve existing subtitle IDs so user_progress.preferred_sub_id survives rescans
+        let existing_sub_rows = sqlx::query(
+            "SELECT id, source, stream_index, file_path
+             FROM media_subtitles
+             WHERE media_item_id = ? AND source IN ('embedded', 'external')",
+        )
+        .bind(&item_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut existing_embedded_ids: HashMap<i32, String> = HashMap::new();
+        let mut existing_external_ids: HashMap<(String, Option<i32>), String> = HashMap::new();
+        for r in existing_sub_rows {
+            let sub_id: String = r.try_get("id")?;
+            let src: String = r.try_get("source")?;
+            if src == "embedded" {
+                if let Some(idx) = r.try_get::<Option<i32>, _>("stream_index")? {
+                    existing_embedded_ids.insert(idx, sub_id);
+                }
+            } else if src == "external" {
+                if let Some(fp) = r.try_get::<Option<String>, _>("file_path")? {
+                    let idx = r.try_get::<Option<i32>, _>("stream_index")?;
+                    existing_external_ids.insert((fp, idx), sub_id);
+                }
+            }
+        }
+
         // Refresh discovered embedded + external subtitle tracks (keep user 'uploaded' tracks)
         sqlx::query(
             "DELETE FROM media_subtitles WHERE media_item_id = ? AND source IN ('embedded', 'external')",
@@ -524,12 +551,25 @@ impl Database {
         .await?;
 
         for sub in subtitles {
+            let sub_id = if sub.source == "embedded" {
+                sub.stream_index
+                    .and_then(|idx| existing_embedded_ids.remove(&idx))
+                    .unwrap_or_else(|| Uuid::new_v4().to_string())
+            } else if sub.source == "external" {
+                sub.file_path
+                    .as_deref()
+                    .and_then(|fp| existing_external_ids.remove(&(fp.to_string(), sub.stream_index)))
+                    .unwrap_or_else(|| Uuid::new_v4().to_string())
+            } else {
+                Uuid::new_v4().to_string()
+            };
+
             sqlx::query(
                 "INSERT INTO media_subtitles (
                     id, media_item_id, source, stream_index, file_path, codec, language, title, is_default, is_forced
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
-            .bind(Uuid::new_v4().to_string())
+            .bind(sub_id)
             .bind(&item_id)
             .bind(&sub.source)
             .bind(sub.stream_index)
@@ -545,6 +585,153 @@ impl Database {
 
         tx.commit().await?;
         Ok(item_id)
+    }
+
+    /// Incrementally syncs only `source = 'external'` subtitle tracks for an item.
+    /// Preserves existing track IDs by `(file_path, stream_index)` (supporting multi-track VobSub `.idx+.sub`),
+    /// skips writes entirely when unchanged, and returns `Ok(true)` if any track was added, updated, or removed.
+    pub async fn sync_external_subtitles(
+        &self,
+        item_id: &str,
+        external_subs: &[UpsertSubtitleTrack],
+    ) -> Result<bool> {
+        let rows = sqlx::query(
+            "SELECT id, stream_index, file_path, codec, language, title, is_default, is_forced
+             FROM media_subtitles
+             WHERE media_item_id = ? AND source = 'external'",
+        )
+        .bind(item_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        struct ExistingExtSub {
+            id: String,
+            codec: String,
+            language: Option<String>,
+            title: Option<String>,
+            is_default: bool,
+            is_forced: bool,
+        }
+
+        let mut existing: HashMap<(String, Option<i32>), ExistingExtSub> =
+            HashMap::with_capacity(rows.len());
+        let mut orphan_ids: Vec<String> = Vec::new();
+        for r in rows {
+            let id: String = r.try_get("id")?;
+            let fp: Option<String> = r.try_get("file_path")?;
+            let stream_index: Option<i32> = r.try_get("stream_index")?;
+            let Some(fp) = fp else {
+                orphan_ids.push(id);
+                continue;
+            };
+            existing.insert(
+                (fp, stream_index),
+                ExistingExtSub {
+                    id,
+                    codec: r.try_get("codec")?,
+                    language: r.try_get("language")?,
+                    title: r.try_get("title")?,
+                    is_default: r.try_get::<i64, _>("is_default")? != 0,
+                    is_forced: r.try_get::<i64, _>("is_forced")? != 0,
+                },
+            );
+        }
+
+        // Fast no-write check when external subtitles on disk match DB exactly
+        let incoming: Vec<&UpsertSubtitleTrack> = external_subs
+            .iter()
+            .filter(|s| s.source == "external" && s.file_path.is_some())
+            .collect();
+
+        if orphan_ids.is_empty()
+            && existing.len() == incoming.len()
+            && incoming.iter().all(|sub| {
+                let key = (
+                    sub.file_path.clone().unwrap_or_default(),
+                    sub.stream_index,
+                );
+                existing.get(&key).is_some_and(|ex| {
+                    ex.codec == sub.codec
+                        && ex.language == sub.language
+                        && ex.title == sub.title
+                        && ex.is_default == sub.is_default
+                        && ex.is_forced == sub.is_forced
+                })
+            })
+        {
+            return Ok(false);
+        }
+
+        let _guard = self.write_lock.lock().await;
+        let mut tx = self.pool.begin().await?;
+
+        for id in orphan_ids {
+            sqlx::query("DELETE FROM media_subtitles WHERE id = ?")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        let mut seen_keys = HashSet::with_capacity(incoming.len());
+        for sub in incoming {
+            let Some(ref fp) = sub.file_path else {
+                continue;
+            };
+            let key = (fp.clone(), sub.stream_index);
+            if !seen_keys.insert(key.clone()) {
+                continue;
+            }
+            if let Some(ex) = existing.remove(&key) {
+                if ex.codec != sub.codec
+                    || ex.language != sub.language
+                    || ex.title != sub.title
+                    || ex.is_default != sub.is_default
+                    || ex.is_forced != sub.is_forced
+                {
+                    sqlx::query(
+                        "UPDATE media_subtitles
+                         SET codec = ?, language = ?, title = ?, is_default = ?, is_forced = ?
+                         WHERE id = ?",
+                    )
+                    .bind(&sub.codec)
+                    .bind(&sub.language)
+                    .bind(&sub.title)
+                    .bind(if sub.is_default { 1 } else { 0 })
+                    .bind(if sub.is_forced { 1 } else { 0 })
+                    .bind(&ex.id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            } else {
+                sqlx::query(
+                    "INSERT INTO media_subtitles (
+                        id, media_item_id, source, stream_index, file_path, codec, language, title, is_default, is_forced
+                    ) VALUES (?, ?, 'external', ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(Uuid::new_v4().to_string())
+                .bind(item_id)
+                .bind(sub.stream_index)
+                .bind(fp)
+                .bind(&sub.codec)
+                .bind(&sub.language)
+                .bind(&sub.title)
+                .bind(if sub.is_default { 1 } else { 0 })
+                .bind(if sub.is_forced { 1 } else { 0 })
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        // Delete any previously stored external subtitles that no longer exist on disk
+        for (_, stale) in existing {
+            sqlx::query("DELETE FROM media_subtitles WHERE id = ?")
+                .bind(&stale.id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn update_item_thumb_key(&self, item_id: &str, thumb_key: &str) -> Result<()> {
@@ -1337,7 +1524,12 @@ impl Database {
 
         let sub_rows = sqlx::query(
             "SELECT id, media_item_id, source, stream_index, codec, language, title, is_default, is_forced
-             FROM media_subtitles WHERE media_item_id = ? ORDER BY source ASC, stream_index ASC",
+             FROM media_subtitles
+             WHERE media_item_id = ?
+             ORDER BY CASE source WHEN 'uploaded' THEN 0 WHEN 'external' THEN 1 ELSE 2 END,
+                      stream_index ASC,
+                      title COLLATE NOCASE ASC,
+                      id ASC",
         )
         .bind(item_id)
         .fetch_all(&self.pool)
@@ -1823,6 +2015,30 @@ impl Database {
         }
 
         Ok((row.try_get("source_path")?, row.try_get("thumb_key")?))
+    }
+
+    pub async fn get_item_sync_info_for_user(
+        &self,
+        user: &User,
+        item_id: &str,
+    ) -> Result<(String, bool)> {
+        let row = sqlx::query(
+            "SELECT library_id, source_path, is_bluray FROM media_items WHERE id = ?",
+        )
+        .bind(item_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| PrismError::NotFound("media item not found".to_string()))?;
+
+        let library_id: String = row.try_get("library_id")?;
+        if !self.user_can_access_library(user, &library_id).await? {
+            return Err(PrismError::NotFound("media item not found".to_string()));
+        }
+
+        Ok((
+            row.try_get("source_path")?,
+            row.try_get::<i64, _>("is_bluray")? != 0,
+        ))
     }
 
     pub async fn get_item_download_info_for_user(
@@ -3367,6 +3583,158 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn syncs_external_subtitles_preserving_ids_and_other_sources() {
+        let dir = std::env::temp_dir().join(format!("prism_sub_sync_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::connect(&dir.join("test.db")).await.unwrap();
+
+        let admin = db
+            .create_user("admin", "hash", UserRole::Admin, &[])
+            .await
+            .unwrap();
+        let lib = db
+            .create_library("Anime", "/media/anime", LibraryKind::Anime)
+            .await
+            .unwrap();
+
+        let item_id = db
+            .upsert_media_item(
+                &UpsertMediaItem {
+                    library_id: lib.id.clone(),
+                    rel_path: "EP01.mkv".into(),
+                    dir_path: "".into(),
+                    file_name: "EP01.mkv".into(),
+                    source_path: "/media/anime/EP01.mkv".into(),
+                    is_bluray: false,
+                    file_size: 1000,
+                    quick_hash: "h1".into(),
+                    mtime_secs: 1,
+                    duration_ms: Some(100_000),
+                    width: Some(1920),
+                    height: Some(1080),
+                    video_codec: Some("hevc".into()),
+                    audio_codec: Some("aac".into()),
+                    hdr_format: None,
+                    container: Some("matroska".into()),
+                    bitrate: Some(5_000_000),
+                    streams: vec![],
+                    chapters: vec![],
+                    display_title: "EP01".into(),
+                    original_title: None,
+                    year: None,
+                    thumb_key: None,
+                },
+                &[UpsertSubtitleTrack {
+                    source: "embedded".into(),
+                    stream_index: Some(2),
+                    file_path: None,
+                    codec: "subrip".into(),
+                    language: Some("eng".into()),
+                    title: Some("English".into()),
+                    is_default: false,
+                    is_forced: false,
+                }],
+            )
+            .await
+            .unwrap();
+
+        let uploaded = db
+            .add_uploaded_subtitle(
+                &admin,
+                &item_id,
+                "/data/subtitles/uploads/u.srt",
+                "srt",
+                Some("zh"),
+                Some("Uploaded"),
+            )
+            .await
+            .unwrap();
+
+        let ext_v1 = vec![UpsertSubtitleTrack {
+            source: "external".into(),
+            stream_index: None,
+            file_path: Some("/media/anime/EP01.chs.ass".into()),
+            codec: "ass".into(),
+            language: Some("zh-Hans".into()),
+            title: Some("chs".into()),
+            is_default: false,
+            is_forced: false,
+        }];
+
+        // Initial insert returns true
+        assert!(db.sync_external_subtitles(&item_id, &ext_v1).await.unwrap());
+        // Identical sync is a no-op returning false
+        assert!(!db.sync_external_subtitles(&item_id, &ext_v1).await.unwrap());
+
+        let detail1 = db.get_item_detail_for_user(&admin, &item_id).await.unwrap();
+        assert_eq!(detail1.subtitles.len(), 3);
+        assert_eq!(detail1.subtitles[0].id, uploaded.id);
+        assert_eq!(detail1.subtitles[1].source, "external");
+        let ext_id = detail1.subtitles[1].id.clone();
+        assert_eq!(detail1.subtitles[2].source, "embedded");
+
+        // Updating metadata for same file_path preserves ID
+        let ext_v2 = vec![UpsertSubtitleTrack {
+            source: "external".into(),
+            stream_index: None,
+            file_path: Some("/media/anime/EP01.chs.ass".into()),
+            codec: "ass".into(),
+            language: Some("zh-Hans".into()),
+            title: Some("chs.default".into()),
+            is_default: true,
+            is_forced: false,
+        }];
+        assert!(db.sync_external_subtitles(&item_id, &ext_v2).await.unwrap());
+        let detail2 = db.get_item_detail_for_user(&admin, &item_id).await.unwrap();
+        assert_eq!(detail2.subtitles[1].id, ext_id);
+        assert!(detail2.subtitles[1].is_default);
+
+        // Removing external subtitle keeps uploaded & embedded untouched
+        assert!(db.sync_external_subtitles(&item_id, &[]).await.unwrap());
+        let detail3 = db.get_item_detail_for_user(&admin, &item_id).await.unwrap();
+        assert_eq!(detail3.subtitles.len(), 2);
+        assert_eq!(detail3.subtitles[0].source, "uploaded");
+        assert_eq!(detail3.subtitles[1].source, "embedded");
+
+        // Multi-track VobSub shares the same file_path with distinct stream_index values
+        let vobsub_tracks = vec![
+            UpsertSubtitleTrack {
+                source: "external".into(),
+                stream_index: Some(0),
+                file_path: Some("/media/anime/EP01.sub".into()),
+                codec: "vobsub".into(),
+                language: Some("en".into()),
+                title: Some("English".into()),
+                is_default: false,
+                is_forced: false,
+            },
+            UpsertSubtitleTrack {
+                source: "external".into(),
+                stream_index: Some(1),
+                file_path: Some("/media/anime/EP01.sub".into()),
+                codec: "vobsub".into(),
+                language: Some("zh".into()),
+                title: Some("Chinese".into()),
+                is_default: false,
+                is_forced: false,
+            },
+        ];
+        assert!(db.sync_external_subtitles(&item_id, &vobsub_tracks).await.unwrap());
+        assert!(!db.sync_external_subtitles(&item_id, &vobsub_tracks).await.unwrap());
+        let detail4 = db.get_item_detail_for_user(&admin, &item_id).await.unwrap();
+        let ext_vobsubs: Vec<_> = detail4
+            .subtitles
+            .iter()
+            .filter(|s| s.codec == "vobsub")
+            .collect();
+        assert_eq!(ext_vobsubs.len(), 2);
+        assert_eq!(ext_vobsubs[0].stream_index, Some(0));
+        assert_eq!(ext_vobsubs[1].stream_index, Some(1));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

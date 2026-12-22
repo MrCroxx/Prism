@@ -19,12 +19,15 @@ export const QUALITY_PRESETS: QualityPreset[] = [
   { id: "480p-1.5m", label: "480p · 1.5 Mbps", maxHeight: 480, maxBitrateBps: 1_500_000 },
 ];
 
+export const SUBTITLE_STYLE_VERSION = 2;
+
 export const DEFAULT_SUBTITLE_STYLE: SubtitleStylePrefs = {
-  fontSizePx: 22,
+  fontSizePx: 24,
   color: "#ffffff",
-  bgOpacity: 0.45,
+  bgOpacity: 0,
   bottomMarginPx: 44,
   outline: true,
+  styleVersion: SUBTITLE_STYLE_VERSION,
 };
 
 interface PlayerState {

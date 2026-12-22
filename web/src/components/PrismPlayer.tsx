@@ -6,6 +6,8 @@ import {
   Activity,
   ArrowLeft,
   Bookmark,
+  Check,
+  ChevronDown,
   Gauge,
   Lock,
   Maximize,
@@ -43,6 +45,7 @@ import type {
 } from "@/api/types";
 import {
   QUALITY_PRESETS,
+  SUBTITLE_STYLE_VERSION,
   usePlayerStore,
   type DrawerTab,
   type LandscapeRotation,
@@ -202,6 +205,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
   const wantPlayOnReadyRef = useRef<boolean>(false);
   const wasNativeFsRef = useRef<boolean>(false);
   const lastTouchTimeRef = useRef<number>(0);
+  const userTouchedSubRef = useRef<boolean>(false);
 
   // Touch gesture refs (stored in local rotated-stage coordinates)
   const touchStartRef = useRef<{
@@ -225,6 +229,9 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
   const [trickplay, setTrickplay] = useState<TrickplayManifest | null>(null);
   const [localSubs, setLocalSubs] = useState<SubtitleTrack[]>(detail.subtitles);
   const [uploadingSub, setUploadingSub] = useState(false);
+  const [subDrawerTab, setSubDrawerTab] = useState<"tracks" | "settings">("tracks");
+  const [showSecondaryList, setShowSecondaryList] = useState(false);
+  const [offsetDraft, setOffsetDraft] = useState("0.0");
 
   const {
     playing,
@@ -397,7 +404,26 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
 
   useEffect(() => {
     setLocalSubs(detail.subtitles);
-  }, [detail.subtitles]);
+    if (userTouchedSubRef.current) return;
+
+    const currentPrimary = usePlayerStore.getState().primarySubId;
+    const preferredId = item.progress?.preferred_sub_id ?? null;
+    const validPreferred =
+      preferredId && detail.subtitles.some((s) => s.id === preferredId) ? preferredId : null;
+
+    if (validPreferred) {
+      if (currentPrimary !== validPreferred) {
+        setPrimarySubId(validPreferred);
+      }
+      return;
+    }
+
+    const smartSub = pickSmartDefaultSubtitle(detail.subtitles);
+    const nextId = smartSub?.id ?? null;
+    if (nextId !== currentPrimary) {
+      setPrimarySubId(nextId);
+    }
+  }, [detail.subtitles, item.progress?.preferred_sub_id, setPrimarySubId]);
 
   const showTransientHud = useCallback((hud: GestureHud, durationMs = 700) => {
     if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
@@ -842,6 +868,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     const capturedVideo = videoRef.current;
     isMountedRef.current = true;
     hasProgressReadyRef.current = false;
+    userTouchedSubRef.current = false;
     resetForNewItem();
     autoFallbackRef.current = false;
 
@@ -849,7 +876,17 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       .getPreferences()
       .then((prefs) => {
         if (prefs && typeof prefs.subtitleStyle === "object" && prefs.subtitleStyle !== null) {
-          setSubtitleStyle(prefs.subtitleStyle as Record<string, never>);
+          const saved = { ...(prefs.subtitleStyle as Record<string, unknown>) };
+          const savedVer = typeof saved.styleVersion === "number" ? saved.styleVersion : 1;
+          // Migrate legacy v1 default `bgOpacity: 0.45` (auto-saved when users tweaked fontSize/margin)
+          // to border-only `bgOpacity: 0`, while preserving user's fontSizePx / bottomMarginPx / color.
+          if (savedVer < SUBTITLE_STYLE_VERSION && saved.bgOpacity === 0.45) {
+            saved.bgOpacity = 0;
+            saved.outline = true;
+            saved.styleVersion = SUBTITLE_STYLE_VERSION;
+            void api.setPreferences({ subtitleStyle: saved }).catch(() => {});
+          }
+          setSubtitleStyle(saved as Partial<typeof subtitleStyle>);
         }
       })
       .catch(() => {});
@@ -863,8 +900,11 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     ) {
       setSelectedAudioIndex(item.progress.preferred_audio_track);
     }
-    if (item.progress?.preferred_sub_id) {
-      setPrimarySubId(item.progress.preferred_sub_id);
+    const preferredSubId = item.progress?.preferred_sub_id ?? null;
+    const hasValidPreferredSub =
+      Boolean(preferredSubId) && detail.subtitles.some((s) => s.id === preferredSubId);
+    if (hasValidPreferredSub && preferredSubId) {
+      setPrimarySubId(preferredSubId);
     } else if (detail.subtitles.length > 0) {
       const smartSub = pickSmartDefaultSubtitle(detail.subtitles);
       if (smartSub) setPrimarySubId(smartSub.id);
@@ -1372,8 +1412,9 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
   };
 
   const saveStylePrefs = (patch: Partial<typeof subtitleStyle>) => {
-    setSubtitleStyle(patch);
-    const merged = { ...usePlayerStore.getState().subtitleStyle, ...patch };
+    const versionedPatch = { ...patch, styleVersion: SUBTITLE_STYLE_VERSION };
+    setSubtitleStyle(versionedPatch);
+    const merged = { ...usePlayerStore.getState().subtitleStyle, ...versionedPatch };
     const existingPrefs = qc.getQueryData<Record<string, unknown>>(["preferences"]) ?? {};
     qc.setQueryData(["preferences"], { ...existingPrefs, subtitleStyle: merged });
     void api.setPreferences({ subtitleStyle: merged }).catch(() => {});
@@ -1459,9 +1500,34 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
             }
           : undefined;
 
-  const secondaryEligibleSubs = localSubs.filter(
-    (s) => s.id !== primarySubId && !s.codec.toLowerCase().includes("pgs")
+  useEffect(() => {
+    setOffsetDraft((subtitleOffsetMs / 1000).toFixed(1));
+  }, [subtitleOffsetMs]);
+
+  const commitOffsetDraft = useCallback(
+    (raw: string) => {
+      const trimmed = raw.trim().replace(/s$/i, "");
+      if (trimmed === "" || trimmed === "-" || trimmed === "+") {
+        setOffsetDraft((subtitleOffsetMs / 1000).toFixed(1));
+        return;
+      }
+      const parsedSec = Number(trimmed);
+      if (Number.isFinite(parsedSec)) {
+        const clampedMs = Math.max(-600_000, Math.min(600_000, Math.round(parsedSec * 1000)));
+        setSubtitleOffsetMs(clampedMs);
+        setOffsetDraft((clampedMs / 1000).toFixed(1));
+      } else {
+        setOffsetDraft((subtitleOffsetMs / 1000).toFixed(1));
+      }
+    },
+    [setSubtitleOffsetMs, subtitleOffsetMs]
   );
+
+  const secondaryEligibleSubs = localSubs.filter((s) => {
+    if (s.id === primarySubId) return false;
+    const c = s.codec.toLowerCase();
+    return c !== "sup" && c !== "vobsub" && c !== "dvd_subtitle" && !c.includes("pgs");
+  });
 
   // Use a bottom sheet only when inline on narrow portrait phones (16:9 box is ~215px tall);
   // in fullscreen / landscape / desktop, use a Bilibili-style right-aligned full-height gradient overlay.
@@ -1569,178 +1635,384 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       )}
 
       {activeDrawer === "subtitles" && (
-        <div className="space-y-4">
-          {/* Primary Subtitle Track Chips (no native <select> so iOS rotated landscape never pops sideways picker) */}
-          <div className="space-y-2">
-            <div className="text-[11px] font-medium text-zinc-400">主字幕</div>
-            <div className="flex flex-wrap gap-1.5">
-              <button
-                type="button"
-                onClick={() => setPrimarySubId(null)}
-                className={`rounded-lg px-2.5 py-1.5 text-xs transition ${
-                  primarySubId === null
-                    ? "bg-indigo-500/30 font-medium text-indigo-100 ring-1 ring-indigo-400/60"
-                    : "bg-white/10 text-zinc-300 hover:bg-white/15"
-                }`}
-              >
-                关闭
-              </button>
-              {localSubs.map((s) => {
-                const active = primarySubId === s.id;
-                return (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => setPrimarySubId(s.id)}
-                    className={`max-w-full truncate rounded-lg px-2.5 py-1.5 text-xs transition ${
-                      active
-                        ? "bg-indigo-500/30 font-medium text-indigo-100 ring-1 ring-indigo-400/60"
-                        : "bg-white/10 text-zinc-200 hover:bg-white/15"
-                    }`}
-                  >
-                    {formatSubLabel(s)}
-                  </button>
-                );
-              })}
-            </div>
+        <div className="space-y-3.5">
+          {/* Segmented Tab Switcher (Tracks vs Sync & Style) */}
+          <div className="grid grid-cols-2 rounded-xl bg-white/8 p-1 ring-1 ring-white/10">
+            <button
+              type="button"
+              onClick={() => setSubDrawerTab("tracks")}
+              className={`rounded-lg py-1.5 text-xs font-medium transition ${
+                subDrawerTab === "tracks"
+                  ? "bg-indigo-500/35 text-white shadow-sm ring-1 ring-indigo-400/50"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              字幕轨道{localSubs.length > 0 ? ` (${localSubs.length})` : ""}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubDrawerTab("settings")}
+              className={`rounded-lg py-1.5 text-xs font-medium transition ${
+                subDrawerTab === "settings"
+                  ? "bg-indigo-500/35 text-white shadow-sm ring-1 ring-indigo-400/50"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              同步与样式
+            </button>
           </div>
 
-          {/* Secondary Dual Subtitle Chips */}
-          {secondaryEligibleSubs.length > 0 && (
-            <div className="space-y-2">
-              <div className="text-[11px] font-medium text-zinc-400">双语副字幕</div>
-              <div className="flex flex-wrap gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setSecondarySubId(null)}
-                  className={`rounded-lg px-2.5 py-1.5 text-xs transition ${
-                    secondarySubId === null
-                      ? "bg-indigo-500/30 font-medium text-indigo-100 ring-1 ring-indigo-400/60"
-                      : "bg-white/10 text-zinc-300 hover:bg-white/15"
-                  }`}
-                >
-                  关闭
-                </button>
-                {secondaryEligibleSubs.map((s) => {
-                  const active = secondarySubId === s.id;
-                  return (
-                    <button
-                      key={s.id}
-                      type="button"
-                      onClick={() => setSecondarySubId(s.id)}
-                      className={`max-w-full truncate rounded-lg px-2.5 py-1.5 text-xs transition ${
-                        active
-                          ? "bg-indigo-500/30 font-medium text-indigo-100 ring-1 ring-indigo-400/60"
-                          : "bg-white/10 text-zinc-200 hover:bg-white/15"
-                      }`}
-                    >
-                      {formatSubLabel(s)}
-                    </button>
-                  );
-                })}
+          {subDrawerTab === "tracks" && (
+            <div className="space-y-3">
+              {/* Primary Subtitle Vertical List */}
+              <div className="space-y-1.5">
+                <div className="px-0.5 text-[11px] font-medium text-zinc-400">主字幕</div>
+                <div className="divide-y divide-white/8 overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      userTouchedSubRef.current = true;
+                      setPrimarySubId(null);
+                    }}
+                    className={`flex w-full items-center justify-between gap-2.5 px-3 py-2.5 text-left text-xs transition ${
+                      primarySubId === null
+                        ? "bg-indigo-500/20 font-medium text-indigo-100"
+                        : "text-zinc-300 hover:bg-white/[0.06]"
+                    }`}
+                  >
+                    <span className="truncate">关闭字幕</span>
+                    {primarySubId === null && (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
+                    )}
+                  </button>
+                  {localSubs.map((s) => {
+                    const active = primarySubId === s.id;
+                    const meta = getSubTrackDisplay(s);
+                    return (
+                      <button
+                        key={s.id}
+                        type="button"
+                        title={meta.title}
+                        onClick={() => {
+                          userTouchedSubRef.current = true;
+                          setPrimarySubId(s.id);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition ${
+                          active
+                            ? "bg-indigo-500/20 font-medium text-white"
+                            : "text-zinc-200 hover:bg-white/[0.06]"
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate">{meta.title}</div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {meta.sourceBadge && (
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                s.source === "external"
+                                  ? "bg-indigo-500/25 text-indigo-200"
+                                  : "bg-emerald-500/25 text-emerald-200"
+                              }`}
+                            >
+                              {meta.sourceBadge}
+                            </span>
+                          )}
+                          <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                            {meta.codec}
+                          </span>
+                          <span className="flex h-4 w-4 items-center justify-center">
+                            {active && <Check className="h-3.5 w-3.5 text-indigo-300" />}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
+
+              {/* Secondary Dual Subtitle Collapsible List */}
+              {secondaryEligibleSubs.length > 0 && (
+                <div className="overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]">
+                  <button
+                    type="button"
+                    onClick={() => setShowSecondaryList((v) => !v)}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs text-zinc-200 hover:bg-white/[0.05]"
+                  >
+                    <span className="font-medium text-zinc-300">双语副字幕</span>
+                    <span className="flex min-w-0 items-center gap-1.5 text-[11px] text-zinc-400">
+                      <span className="max-w-[140px] truncate">
+                        {(() => {
+                          if (!secondarySubId) return "关闭";
+                          const found =
+                            secondaryEligibleSubs.find((s) => s.id === secondarySubId) ??
+                            localSubs.find((s) => s.id === secondarySubId);
+                          return found ? getSubTrackDisplay(found).title : "关闭";
+                        })()}
+                      </span>
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 shrink-0 transition-transform ${
+                          showSecondaryList ? "rotate-180" : ""
+                        }`}
+                      />
+                    </span>
+                  </button>
+                  {showSecondaryList && (
+                    <div className="divide-y divide-white/8 border-t border-white/10">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSecondarySubId(null);
+                          setShowSecondaryList(false);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition ${
+                          secondarySubId === null
+                            ? "bg-indigo-500/20 font-medium text-indigo-100"
+                            : "text-zinc-300 hover:bg-white/[0.06]"
+                        }`}
+                      >
+                        <span>关闭</span>
+                        {secondarySubId === null && (
+                          <Check className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
+                        )}
+                      </button>
+                      {secondaryEligibleSubs.map((s) => {
+                        const active = secondarySubId === s.id;
+                        const meta = getSubTrackDisplay(s);
+                        return (
+                          <button
+                            key={s.id}
+                            type="button"
+                            title={meta.title}
+                            onClick={() => {
+                              setSecondarySubId(s.id);
+                              setShowSecondaryList(false);
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition ${
+                              active
+                                ? "bg-indigo-500/20 font-medium text-white"
+                                : "text-zinc-200 hover:bg-white/[0.06]"
+                            }`}
+                          >
+                            <span className="min-w-0 flex-1 truncate">{meta.title}</span>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                                {meta.codec}
+                              </span>
+                              <span className="flex h-4 w-4 items-center justify-center">
+                                {active && <Check className="h-3.5 w-3.5 text-indigo-300" />}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Upload Subtitle */}
+              <label className="flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-dashed border-white/18 bg-white/[0.03] py-2.5 text-xs text-zinc-300 transition hover:border-indigo-400/70 hover:bg-white/[0.06] hover:text-white">
+                <Upload className="h-3.5 w-3.5" />
+                {uploadingSub ? "上传中..." : "上传本地字幕"}
+                <input
+                  type="file"
+                  accept=".ass,.ssa,.srt,.vtt,.sub,.sup"
+                  className="hidden"
+                  disabled={uploadingSub}
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    setUploadingSub(true);
+                    try {
+                      const track = await api.uploadSubtitle(item.id, file);
+                      userTouchedSubRef.current = true;
+                      setLocalSubs((prev) => [...prev, track]);
+                      setPrimarySubId(track.id);
+                      onSubtitleUploaded?.();
+                    } finally {
+                      setUploadingSub(false);
+                      e.target.value = "";
+                    }
+                  }}
+                />
+              </label>
             </div>
           )}
 
-          {/* Timing Offset (single-row tap steppers) */}
-          <div className="space-y-2 border-t border-white/10 pt-3">
-            <div className="flex items-center justify-between text-[11px] text-zinc-400">
-              <span>时间偏移</span>
-              <span className="font-mono text-zinc-200">
-                {subtitleOffsetMs >= 0 ? `+${subtitleOffsetMs}` : subtitleOffsetMs} ms
-              </span>
-            </div>
-            <div className="grid grid-cols-5 gap-1.5">
-              {[-500, -100, 0, 100, 500].map((delta) => (
-                <button
-                  key={delta}
-                  type="button"
-                  onClick={() =>
-                    setSubtitleOffsetMs(delta === 0 ? 0 : subtitleOffsetMs + delta)
-                  }
-                  className="rounded-lg bg-white/10 py-2 text-[11px] font-medium text-zinc-100 active:bg-white/25 hover:bg-white/15"
-                >
-                  {delta === 0 ? "重置" : delta > 0 ? `+${delta / 1000}s` : `${delta / 1000}s`}
-                </button>
-              ))}
-            </div>
-          </div>
+          {subDrawerTab === "settings" && (
+            <div className="space-y-3">
+              {/* Timing Offset Card: Direct numeric input + fine/coarse nudge buttons */}
+              <div className="space-y-2.5 rounded-xl border border-white/10 bg-white/[0.04] p-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-zinc-200">时间偏移</span>
+                  <button
+                    type="button"
+                    disabled={subtitleOffsetMs === 0}
+                    onClick={() => setSubtitleOffsetMs(0)}
+                    className={`rounded-md px-2 py-0.5 text-[11px] transition ${
+                      subtitleOffsetMs !== 0
+                        ? "bg-white/10 text-indigo-200 hover:bg-white/18"
+                        : "cursor-default text-zinc-600"
+                    }`}
+                  >
+                    重置
+                  </button>
+                </div>
 
-          {/* Touch-friendly +/- Steppers (zero rotated-slider axis bugs) */}
-          <div className="space-y-2.5 border-t border-white/10 pt-3">
-            <StepperRow
-              label="字号"
-              value={`${subtitleStyle.fontSizePx}px`}
-              onDec={() =>
-                saveStylePrefs({ fontSizePx: Math.max(14, subtitleStyle.fontSizePx - 2) })
-              }
-              onInc={() =>
-                saveStylePrefs({ fontSizePx: Math.min(40, subtitleStyle.fontSizePx + 2) })
-              }
-            />
-            <StepperRow
-              label="背景"
-              value={`${Math.round(subtitleStyle.bgOpacity * 100)}%`}
-              onDec={() =>
-                saveStylePrefs({
-                  bgOpacity: Math.max(0, Math.round((subtitleStyle.bgOpacity - 0.15) * 100) / 100),
-                })
-              }
-              onInc={() =>
-                saveStylePrefs({
-                  bgOpacity: Math.min(1, Math.round((subtitleStyle.bgOpacity + 0.15) * 100) / 100),
-                })
-              }
-            />
-            <StepperRow
-              label="底部距离"
-              value={`${subtitleStyle.bottomMarginPx}px`}
-              onDec={() =>
-                saveStylePrefs({ bottomMarginPx: Math.max(16, subtitleStyle.bottomMarginPx - 8) })
-              }
-              onInc={() =>
-                saveStylePrefs({ bottomMarginPx: Math.min(140, subtitleStyle.bottomMarginPx + 8) })
-              }
-            />
-            <StepperRow
-              label={
-                <span className="inline-flex items-center gap-1">
-                  <Sun className="h-3.5 w-3.5" /> 亮度
-                </span>
-              }
-              value={`${Math.round(brightness * 100)}%`}
-              onDec={() => setBrightness(Math.round((brightness - 0.1) * 100) / 100)}
-              onInc={() => setBrightness(Math.round((brightness + 0.1) * 100) / 100)}
-            />
-          </div>
+                {/* Primary input row: [-] [ editable seconds ] [+] */}
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSubtitleOffsetMs(subtitleOffsetMs - 100)}
+                    className="flex h-9 w-10 shrink-0 items-center justify-center rounded-lg bg-white/10 text-zinc-100 active:bg-white/25 hover:bg-white/15"
+                    title="提前 0.1 秒"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                  <div className="relative flex h-9 flex-1 items-center rounded-lg border border-white/15 bg-black/40 px-2.5 focus-within:border-indigo-400/70">
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      aria-label="字幕时间偏移（秒）"
+                      value={offsetDraft}
+                      onChange={(e) => setOffsetDraft(e.target.value)}
+                      onBlur={(e) => commitOffsetDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          commitOffsetDraft(e.currentTarget.value);
+                          e.currentTarget.blur();
+                        } else if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          setSubtitleOffsetMs(subtitleOffsetMs + 100);
+                        } else if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          setSubtitleOffsetMs(subtitleOffsetMs - 100);
+                        }
+                      }}
+                      className="w-full bg-transparent text-center font-mono text-xs font-medium tabular-nums text-white outline-none"
+                    />
+                    <span className="shrink-0 pl-1 font-mono text-[11px] text-zinc-400">秒</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSubtitleOffsetMs(subtitleOffsetMs + 100)}
+                    className="flex h-9 w-10 shrink-0 items-center justify-center rounded-lg bg-white/10 text-zinc-100 active:bg-white/25 hover:bg-white/15"
+                    title="延后 0.1 秒"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
 
-          {/* Upload Subtitle */}
-          <div className="border-t border-white/10 pt-3">
-            <label className="flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-dashed border-white/20 bg-white/5 py-2.5 text-xs text-zinc-200 hover:border-indigo-400 hover:text-white">
-              <Upload className="h-3.5 w-3.5" />
-              {uploadingSub ? "上传中..." : "上传字幕 (.ass / .srt / .vtt / .sup)"}
-              <input
-                type="file"
-                accept=".ass,.ssa,.srt,.vtt,.sup"
-                className="hidden"
-                disabled={uploadingSub}
-                onChange={async (e) => {
-                  const file = e.target.files?.[0];
-                  if (!file) return;
-                  setUploadingSub(true);
-                  try {
-                    const track = await api.uploadSubtitle(item.id, file);
-                    setLocalSubs((prev) => [...prev, track]);
-                    setPrimarySubId(track.id);
-                    onSubtitleUploaded?.();
-                  } finally {
-                    setUploadingSub(false);
-                    e.target.value = "";
+                {/* Coarse quick steppers */}
+                <div className="grid grid-cols-4 gap-1.5">
+                  {[-1000, -500, 500, 1000].map((delta) => (
+                    <button
+                      key={delta}
+                      type="button"
+                      onClick={() => setSubtitleOffsetMs(subtitleOffsetMs + delta)}
+                      className="rounded-lg bg-white/8 py-1.5 font-mono text-[11px] font-medium tabular-nums text-zinc-200 active:bg-white/25 hover:bg-white/15"
+                    >
+                      {delta > 0 ? `+${delta / 1000}s` : `${delta / 1000}s`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Appearance Card: Unified right-aligned 128px control column */}
+              <div className="divide-y divide-white/8 rounded-xl border border-white/10 bg-white/[0.04] px-3">
+                <StepperRow
+                  label="字号"
+                  value={`${subtitleStyle.fontSizePx}px`}
+                  onDec={() =>
+                    saveStylePrefs({ fontSizePx: Math.max(14, subtitleStyle.fontSizePx - 2) })
                   }
-                }}
-              />
-            </label>
-          </div>
+                  onInc={() =>
+                    saveStylePrefs({ fontSizePx: Math.min(40, subtitleStyle.fontSizePx + 2) })
+                  }
+                />
+                <div className="flex h-11 items-center justify-between gap-2">
+                  <span className="text-xs text-zinc-300">黑色描边</span>
+                  <div className="grid h-8 w-[128px] grid-cols-2 rounded-lg bg-white/10 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => saveStylePrefs({ outline: false })}
+                      className={`rounded-md text-xs font-medium transition ${
+                        !subtitleStyle.outline
+                          ? "bg-zinc-700 text-white shadow-sm"
+                          : "text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      关闭
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => saveStylePrefs({ outline: true })}
+                      className={`rounded-md text-xs font-medium transition ${
+                        subtitleStyle.outline
+                          ? "bg-indigo-500/50 text-white shadow-sm"
+                          : "text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      开启
+                    </button>
+                  </div>
+                </div>
+                <StepperRow
+                  label="背景框"
+                  value={
+                    subtitleStyle.bgOpacity <= 0.01
+                      ? "无"
+                      : `${Math.round(subtitleStyle.bgOpacity * 100)}%`
+                  }
+                  onDec={() =>
+                    saveStylePrefs({
+                      bgOpacity: Math.max(
+                        0,
+                        Math.round((subtitleStyle.bgOpacity - 0.15) * 100) / 100
+                      ),
+                    })
+                  }
+                  onInc={() =>
+                    saveStylePrefs({
+                      bgOpacity: Math.min(
+                        1,
+                        Math.round((subtitleStyle.bgOpacity + 0.15) * 100) / 100
+                      ),
+                    })
+                  }
+                />
+                <StepperRow
+                  label="底部距离"
+                  value={`${subtitleStyle.bottomMarginPx}px`}
+                  onDec={() =>
+                    saveStylePrefs({
+                      bottomMarginPx: Math.max(16, subtitleStyle.bottomMarginPx - 8),
+                    })
+                  }
+                  onInc={() =>
+                    saveStylePrefs({
+                      bottomMarginPx: Math.min(140, subtitleStyle.bottomMarginPx + 8),
+                    })
+                  }
+                />
+              </div>
+
+              {/* Screen Brightness Card (same aligned control width) */}
+              <div className="rounded-xl border border-white/10 bg-white/[0.04] px-3">
+                <StepperRow
+                  label={
+                    <span className="inline-flex items-center gap-1.5">
+                      <Sun className="h-3.5 w-3.5 text-zinc-400" /> 画面亮度
+                    </span>
+                  }
+                  value={`${Math.round(brightness * 100)}%`}
+                  onDec={() => setBrightness(Math.round((brightness - 0.1) * 100) / 100)}
+                  onInc={() => setBrightness(Math.round((brightness + 0.1) * 100) / 100)}
+                />
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -2514,23 +2786,23 @@ function StepperRow({
   onInc: () => void;
 }) {
   return (
-    <div className="flex items-center justify-between gap-2">
+    <div className="flex h-11 items-center justify-between gap-2">
       <span className="text-xs text-zinc-300">{label}</span>
-      <div className="flex items-center gap-1.5">
+      <div className="flex h-8 w-[128px] items-center justify-between rounded-lg bg-white/10 p-0.5">
         <button
           type="button"
           onClick={onDec}
-          className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/10 text-zinc-100 active:bg-white/25 hover:bg-white/15"
+          className="flex h-7 w-8 items-center justify-center rounded-md text-zinc-100 active:bg-white/25 hover:bg-white/15"
         >
           <Minus className="h-3.5 w-3.5" />
         </button>
-        <span className="w-12 text-center text-xs font-medium tabular-nums text-zinc-100">
+        <span className="flex-1 text-center text-xs font-medium tabular-nums text-zinc-100">
           {value}
         </span>
         <button
           type="button"
           onClick={onInc}
-          className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/10 text-zinc-100 active:bg-white/25 hover:bg-white/15"
+          className="flex h-7 w-8 items-center justify-center rounded-md text-zinc-100 active:bg-white/25 hover:bg-white/15"
         >
           <Plus className="h-3.5 w-3.5" />
         </button>
@@ -2566,30 +2838,106 @@ function TrickplayPreview({
   );
 }
 
-function formatSubLabel(s: SubtitleTrack): string {
-  const parts = [s.title || s.language || s.source, s.codec.toUpperCase()];
-  if (s.source !== "embedded") parts.push(s.source);
-  return parts.filter(Boolean).join(" · ");
+function getSubTrackDisplay(s: SubtitleTrack): {
+  title: string;
+  codec: string;
+  sourceBadge: string | null;
+} {
+  const codec = s.codec.toUpperCase();
+  const sourceBadge =
+    s.source === "external" ? "外挂" : s.source === "uploaded" ? "上传" : null;
+  const fallbackName =
+    s.source === "external" ? "外挂字幕" : s.source === "uploaded" ? "已上传字幕" : "内封字幕";
+  const langLabel = formatLanguageName(s.language);
+  const title = s.title || langLabel || fallbackName;
+  return { title, codec, sourceBadge };
+}
+
+function formatLanguageName(lang: string | null | undefined): string | null {
+  if (!lang) return null;
+  const l = lang.toLowerCase();
+  if (l === "zh-hans" || l === "zh-cn") return "简体中文";
+  if (l === "zh-hant" || l === "zh-tw" || l === "zh-hk") return "繁体中文";
+  if (l === "zh" || l === "chi" || l === "zho") return "中文";
+  if (l === "en" || l === "eng") return "English";
+  if (l === "ja" || l === "jpn") return "日本語";
+  if (l === "ko" || l === "kor") return "한국어";
+  return lang;
 }
 
 function pickSmartDefaultSubtitle(subs: SubtitleTrack[]): SubtitleTrack | null {
+  if (subs.length === 0) return null;
+
   const score = (s: SubtitleTrack) => {
     let sc = 0;
+    const isSidecar = s.source === "external" || s.source === "uploaded";
     const lang = (s.language ?? "").toLowerCase();
     const title = (s.title ?? "").toLowerCase();
-    if (
+    const codec = s.codec.toLowerCase();
+
+    // Sidecar external/uploaded subtitles always take priority over embedded tracks
+    if (s.source === "uploaded") {
+      sc += 1200;
+    } else if (s.source === "external") {
+      sc += 1000;
+    }
+
+    const isZhHans =
+      lang.includes("zh-hans") ||
+      lang.includes("zh-cn") ||
+      title.includes("简") ||
+      title.includes("chs") ||
+      /(^|[\s._\-[\]()])(sc|jpsc|scjp|gb)($|[\s._\-[\]()])/i.test(title);
+    const isZhHant =
+      lang.includes("zh-hant") ||
+      lang.includes("zh-tw") ||
+      lang.includes("zh-hk") ||
+      title.includes("繁") ||
+      title.includes("cht") ||
+      /(^|[\s._\-[\]()])(tc|jptc|tcjp|big5)($|[\s._\-[\]()])/i.test(title);
+    const isZh =
       lang.includes("zh") ||
       lang.includes("chi") ||
-      title.includes("简") ||
-      title.includes("chs")
-    ) {
+      title.includes("中") ||
+      title.includes("双语") ||
+      title.includes("雙語");
+
+    if (isZhHans) {
       sc += 100;
+    } else if (isZh) {
+      sc += 90;
+    } else if (isZhHant) {
+      sc += 80;
+    } else if (isSidecar && !lang) {
+      // Exact filename match (e.g. `Movie.srt` with no lang tag) is usually the user's primary sub
+      sc += 70;
+    } else if (isSidecar) {
+      if (lang === "en" || lang.startsWith("en-")) sc += 30;
+      else if (lang === "ja" || lang.startsWith("ja-")) sc += 20;
+      else sc += 10;
     }
-    if (s.codec.toLowerCase() === "ass" || s.codec.toLowerCase() === "ssa") sc += 25;
-    if (s.source === "external" || s.source === "uploaded") sc += 15;
-    if (s.is_default) sc += 10;
+
+    if (codec === "ass" || codec === "ssa") {
+      sc += 25;
+    } else if (sc > 0) {
+      if (codec === "srt" || codec === "vtt" || codec === "sub") sc += 15;
+      else if (
+        codec === "sup" ||
+        codec === "vobsub" ||
+        codec === "dvd_subtitle" ||
+        codec === "hdmv_pgs_subtitle" ||
+        codec === "pgssub"
+      ) {
+        sc += 5;
+      }
+    }
+
+    if (s.is_default) sc += 20;
+    if (s.is_forced) sc -= 50;
+
     return sc;
   };
+
   const sorted = [...subs].sort((a, b) => score(b) - score(a));
   return score(sorted[0]) > 0 ? sorted[0] : null;
 }

@@ -615,6 +615,19 @@ async fn get_item_detail(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<MediaItemDetail>> {
+    // Live-refresh sidecar external subtitles from the video's directory on playback open
+    // so newly added/renamed/removed subtitle files work immediately without a full library scan.
+    if let Ok((source_path, is_bluray)) = state.db.get_item_sync_info_for_user(&user, &id).await {
+        let path_buf = PathBuf::from(source_path);
+        if let Ok(external_subs) = tokio::task::spawn_blocking(move || {
+            prism_scanner::discover_external_subtitles_for_item(&path_buf, is_bluray)
+        })
+        .await
+        {
+            let _ = state.db.sync_external_subtitles(&id, &external_subs).await;
+        }
+    }
+
     let detail = state.db.get_item_detail_for_user(&user, &id).await?;
     Ok(Json(detail))
 }
