@@ -5,6 +5,7 @@ import type Hls from "hls.js";
 import {
   Activity,
   ArrowLeft,
+  AudioLines,
   Bookmark,
   Check,
   ChevronDown,
@@ -2627,8 +2628,9 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                           activeDrawer === "audio" ? "bg-indigo-500/40 text-indigo-200" : ""
                         }`}
                         title="音轨"
+                        aria-label="音轨"
                       >
-                        <Volume2 className="h-4 w-4" />
+                        <AudioLines className="h-4 w-4" />
                       </button>
                     )}
 
