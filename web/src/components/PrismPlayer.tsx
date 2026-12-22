@@ -9,12 +9,10 @@ import {
   Bookmark,
   Check,
   ChevronDown,
-  Gauge,
   Lock,
   Maximize,
   Minimize,
   Minus,
-  MonitorPlay,
   Pause,
   Play,
   Plus,
@@ -1564,34 +1562,40 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       style={{ WebkitOverflowScrolling: "touch" }}
     >
       {activeDrawer === "quality" && (
-        <div className="space-y-1.5">
-          {QUALITY_PRESETS.map((q) => (
-            <button
-              key={q.id}
-              type="button"
-              onClick={() => {
-                setQualityId(q.id);
-                setActiveDrawer(null);
-                void startPlayback({
-                  startSec: absoluteTimeSec,
-                  quality: q.id,
-                  autoplay: playing,
-                });
-              }}
-              className={`flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-left text-xs transition ${
-                qualityId === q.id
-                  ? "border-indigo-400/70 bg-indigo-500/30 font-medium text-indigo-100"
-                  : "border-white/10 bg-white/8 text-zinc-200 hover:border-white/20 hover:bg-white/15"
-              }`}
-            >
-              <span>{q.label}</span>
-            </button>
-          ))}
+        <div className="divide-y divide-white/8 overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]">
+          {QUALITY_PRESETS.map((q) => {
+            const active = qualityId === q.id;
+            return (
+              <button
+                key={q.id}
+                type="button"
+                onClick={() => {
+                  setQualityId(q.id);
+                  setActiveDrawer(null);
+                  void startPlayback({
+                    startSec: absoluteTimeSec,
+                    quality: q.id,
+                    autoplay: playing,
+                  });
+                }}
+                className={`flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition ${
+                  active
+                    ? "bg-indigo-500/20 font-medium text-white"
+                    : "text-zinc-200 hover:bg-white/[0.06]"
+                }`}
+              >
+                <span className="truncate">{q.label}</span>
+                <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                  {active && <Check className="h-3.5 w-3.5 text-indigo-300" />}
+                </span>
+              </button>
+            );
+          })}
         </div>
       )}
 
       {activeDrawer === "audio" && (
-        <div className="space-y-1.5">
+        <div className="divide-y divide-white/8 overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]">
           {audioStreams.map((a) => {
             const active =
               selectedAudioIndex === a.index ||
@@ -1609,16 +1613,24 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                     autoplay: playing,
                   });
                 }}
-                className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left text-xs transition ${
+                className={`flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition ${
                   active
-                    ? "border-indigo-400/70 bg-indigo-500/30 font-medium text-indigo-100"
-                    : "border-white/10 bg-white/8 text-zinc-200 hover:border-white/20 hover:bg-white/15"
+                    ? "bg-indigo-500/20 font-medium text-white"
+                    : "text-zinc-200 hover:bg-white/[0.06]"
                 }`}
               >
-                <span className="truncate">{a.title || a.language || `Track #${a.index}`}</span>
-                <span className="shrink-0 text-[10px] uppercase text-zinc-400">
-                  {a.codec_name} {a.channels ? `${a.channels}ch` : ""}
+                <span className="min-w-0 flex-1 truncate">
+                  {a.title || formatLanguageName(a.language) || `音轨 #${a.index}`}
                 </span>
+                <div className="flex shrink-0 items-center gap-2">
+                  <span className="text-[11px] uppercase text-zinc-400">
+                    {a.codec_name}
+                    {a.channels ? ` ${a.channels}ch` : ""}
+                  </span>
+                  <span className="flex h-4 w-4 items-center justify-center">
+                    {active && <Check className="h-3.5 w-3.5 text-indigo-300" />}
+                  </span>
+                </div>
               </button>
             );
           })}
@@ -1626,7 +1638,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       )}
 
       {activeDrawer === "chapters" && (
-        <div className="space-y-1.5">
+        <div className="divide-y divide-white/8 overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]">
           {detail.chapters.map((ch) => (
             <button
               key={ch.index}
@@ -1635,10 +1647,12 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                 seekToAbsolute(ch.start_ms / 1000);
                 setActiveDrawer(null);
               }}
-              className="flex w-full items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/8 px-3.5 py-2.5 text-left text-xs text-zinc-200 hover:border-white/20 hover:bg-white/15"
+              className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs text-zinc-200 transition hover:bg-white/[0.06]"
             >
-              <span className="truncate">{ch.title || `Chapter ${ch.index + 1}`}</span>
-              <span className="shrink-0 tabular-nums text-zinc-400">
+              <span className="min-w-0 flex-1 truncate">
+                {ch.title || `章节 ${ch.index + 1}`}
+              </span>
+              <span className="shrink-0 tabular-nums text-[11px] text-zinc-400">
                 {formatDuration(ch.start_ms)}
               </span>
             </button>
@@ -1647,8 +1661,8 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       )}
 
       {activeDrawer === "subtitles" && (
-        <div className="space-y-3.5">
-          {/* Segmented Tab Switcher (Tracks vs Sync & Style) */}
+        <div className="space-y-3">
+          {/* Segmented Tab Switcher */}
           <div className="grid grid-cols-2 rounded-xl bg-white/8 p-1 ring-1 ring-white/10">
             <button
               type="button"
@@ -1659,7 +1673,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                   : "text-zinc-400 hover:text-zinc-200"
               }`}
             >
-              字幕轨道{localSubs.length > 0 ? ` (${localSubs.length})` : ""}
+              轨道
             </button>
             <button
               type="button"
@@ -1677,70 +1691,53 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
           {subDrawerTab === "tracks" && (
             <div className="space-y-3">
               {/* Primary Subtitle Vertical List */}
-              <div className="space-y-1.5">
-                <div className="px-0.5 text-[11px] font-medium text-zinc-400">主字幕</div>
-                <div className="divide-y divide-white/8 overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      userTouchedSubRef.current = true;
-                      setPrimarySubId(null);
-                    }}
-                    className={`flex w-full items-center justify-between gap-2.5 px-3 py-2.5 text-left text-xs transition ${
-                      primarySubId === null
-                        ? "bg-indigo-500/20 font-medium text-indigo-100"
-                        : "text-zinc-300 hover:bg-white/[0.06]"
-                    }`}
-                  >
-                    <span className="truncate">关闭字幕</span>
-                    {primarySubId === null && (
-                      <Check className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
-                    )}
-                  </button>
-                  {localSubs.map((s) => {
-                    const active = primarySubId === s.id;
-                    const meta = getSubTrackDisplay(s);
-                    return (
-                      <button
-                        key={s.id}
-                        type="button"
-                        title={meta.title}
-                        onClick={() => {
-                          userTouchedSubRef.current = true;
-                          setPrimarySubId(s.id);
-                        }}
-                        className={`flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition ${
-                          active
-                            ? "bg-indigo-500/20 font-medium text-white"
-                            : "text-zinc-200 hover:bg-white/[0.06]"
-                        }`}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate">{meta.title}</div>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          {meta.sourceBadge && (
-                            <span
-                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                                s.source === "external"
-                                  ? "bg-indigo-500/25 text-indigo-200"
-                                  : "bg-emerald-500/25 text-emerald-200"
-                              }`}
-                            >
-                              {meta.sourceBadge}
-                            </span>
-                          )}
-                          <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
-                            {meta.codec}
-                          </span>
-                          <span className="flex h-4 w-4 items-center justify-center">
-                            {active && <Check className="h-3.5 w-3.5 text-indigo-300" />}
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
+              <div className="divide-y divide-white/8 overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    userTouchedSubRef.current = true;
+                    setPrimarySubId(null);
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition ${
+                    primarySubId === null
+                      ? "bg-indigo-500/20 font-medium text-white"
+                      : "text-zinc-300 hover:bg-white/[0.06]"
+                  }`}
+                >
+                  <span className="truncate">关闭字幕</span>
+                  <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                    {primarySubId === null && <Check className="h-3.5 w-3.5 text-indigo-300" />}
+                  </span>
+                </button>
+                {localSubs.map((s) => {
+                  const active = primarySubId === s.id;
+                  const meta = getSubTrackDisplay(s);
+                  const subtitleMeta = [meta.sourceBadge, meta.codec].filter(Boolean).join(" · ");
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      title={meta.title}
+                      onClick={() => {
+                        userTouchedSubRef.current = true;
+                        setPrimarySubId(s.id);
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition ${
+                        active
+                          ? "bg-indigo-500/20 font-medium text-white"
+                          : "text-zinc-200 hover:bg-white/[0.06]"
+                      }`}
+                    >
+                      <span className="min-w-0 flex-1 truncate">{meta.title}</span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className="text-[11px] text-zinc-400">{subtitleMeta}</span>
+                        <span className="flex h-4 w-4 items-center justify-center">
+                          {active && <Check className="h-3.5 w-3.5 text-indigo-300" />}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
 
               {/* Secondary Dual Subtitle Collapsible List */}
@@ -1751,7 +1748,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                     onClick={() => setShowSecondaryList((v) => !v)}
                     className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs text-zinc-200 hover:bg-white/[0.05]"
                   >
-                    <span className="font-medium text-zinc-300">双语副字幕</span>
+                    <span className="text-zinc-300">双语副字幕</span>
                     <span className="flex min-w-0 items-center gap-1.5 text-[11px] text-zinc-400">
                       <span className="max-w-[140px] truncate">
                         {(() => {
@@ -1779,14 +1776,16 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                         }}
                         className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition ${
                           secondarySubId === null
-                            ? "bg-indigo-500/20 font-medium text-indigo-100"
+                            ? "bg-indigo-500/20 font-medium text-white"
                             : "text-zinc-300 hover:bg-white/[0.06]"
                         }`}
                       >
                         <span>关闭</span>
-                        {secondarySubId === null && (
-                          <Check className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
-                        )}
+                        <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                          {secondarySubId === null && (
+                            <Check className="h-3.5 w-3.5 text-indigo-300" />
+                          )}
+                        </span>
                       </button>
                       {secondaryEligibleSubs.map((s) => {
                         const active = secondarySubId === s.id;
@@ -1807,10 +1806,8 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                             }`}
                           >
                             <span className="min-w-0 flex-1 truncate">{meta.title}</span>
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
-                                {meta.codec}
-                              </span>
+                            <div className="flex shrink-0 items-center gap-2">
+                              <span className="text-[11px] text-zinc-400">{meta.codec}</span>
                               <span className="flex h-4 w-4 items-center justify-center">
                                 {active && <Check className="h-3.5 w-3.5 text-indigo-300" />}
                               </span>
@@ -2374,20 +2371,15 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                       <ArrowLeft className="h-5 w-5" />
                     </button>
                   )}
-                  <div className="min-w-0">
+                  <div className="flex min-w-0 items-center gap-2">
                     <div className="truncate text-xs font-medium text-white sm:text-sm">
                       {item.display_title}
                     </div>
-                    <div className="flex items-center gap-1.5 text-[10px] text-zinc-300">
-                      <span className="rounded border border-indigo-400/35 bg-indigo-500/25 px-1.5 py-0.5 font-medium text-indigo-100">
-                        {playMethodBadge}
+                    {item.hdr_format && (
+                      <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+                        {item.hdr_format}
                       </span>
-                      {item.hdr_format && (
-                        <span className="rounded border border-amber-400/35 bg-amber-500/25 px-1.5 py-0.5 text-amber-100">
-                          {item.hdr_format}
-                        </span>
-                      )}
-                    </div>
+                    )}
                   </div>
                 </div>
 
@@ -2586,10 +2578,12 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                         v.playbackRate = next;
                         setPlaybackRate(next);
                       }}
-                      className="flex h-8 items-center gap-0.5 rounded-lg bg-white/8 px-1.5 text-[11px] font-semibold tabular-nums ring-1 ring-white/12 hover:bg-white/18 sm:px-2 sm:text-xs"
+                      className={`flex h-8 items-center justify-center rounded-lg px-2 text-xs font-medium tabular-nums transition hover:bg-white/15 ${
+                        playbackRate !== 1 ? "text-indigo-300" : "text-zinc-200 hover:text-white"
+                      }`}
                       title="倍速"
+                      aria-label="倍速"
                     >
-                      <Gauge className="hidden h-3.5 w-3.5 sm:inline" />
                       {playbackRate}x
                     </button>
 
@@ -2601,13 +2595,15 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                           e.stopPropagation();
                           toggleDrawer("chapters");
                         }}
-                        className={`flex h-8 w-8 items-center justify-center rounded-lg hover:bg-white/15 ${
-                          activeDrawer === "chapters" ? "bg-indigo-500/40 text-indigo-200" : ""
+                        className={`flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-white/15 ${
+                          activeDrawer === "chapters"
+                            ? "bg-white/15 text-indigo-300"
+                            : "text-zinc-200 hover:text-white"
                         }`}
                         title="章节"
                         aria-label="章节"
                       >
-                        <Bookmark className="h-4 w-4" />
+                        <Bookmark className="h-[18px] w-[18px]" />
                       </button>
                     )}
 
@@ -2618,15 +2614,16 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                         e.stopPropagation();
                         toggleDrawer("quality");
                       }}
-                      className={`flex h-8 items-center gap-1 rounded-lg px-2 text-[11px] font-semibold ring-1 transition sm:text-xs ${
-                        activeDrawer === "quality" || qualityId !== "auto"
-                          ? "bg-indigo-500/35 text-indigo-100 ring-indigo-400/50"
-                          : "bg-white/8 text-zinc-100 ring-white/12 hover:bg-white/18"
+                      className={`flex h-8 items-center justify-center rounded-lg px-2 text-xs font-medium transition hover:bg-white/15 ${
+                        activeDrawer === "quality"
+                          ? "bg-white/15 text-indigo-300"
+                          : qualityId !== "auto"
+                            ? "text-indigo-300"
+                            : "text-zinc-200 hover:text-white"
                       }`}
                       title="画质"
                       aria-label="画质"
                     >
-                      <MonitorPlay className="hidden h-3.5 w-3.5 sm:inline" />
                       {qualityBadge}
                     </button>
 
@@ -2638,13 +2635,15 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                           e.stopPropagation();
                           toggleDrawer("audio");
                         }}
-                        className={`flex h-8 w-8 items-center justify-center rounded-lg hover:bg-white/15 ${
-                          activeDrawer === "audio" ? "bg-indigo-500/40 text-indigo-200" : ""
+                        className={`flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-white/15 ${
+                          activeDrawer === "audio"
+                            ? "bg-white/15 text-indigo-300"
+                            : "text-zinc-200 hover:text-white"
                         }`}
                         title="音轨"
                         aria-label="音轨"
                       >
-                        <AudioLines className="h-4 w-4" />
+                        <AudioLines className="h-[18px] w-[18px]" />
                       </button>
                     )}
 
@@ -2655,15 +2654,17 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                         e.stopPropagation();
                         toggleDrawer("subtitles");
                       }}
-                      className={`flex h-8 w-8 items-center justify-center rounded-lg hover:bg-white/15 ${
-                        activeDrawer === "subtitles" || primarySubId
-                          ? "text-indigo-300"
-                          : "text-zinc-200"
+                      className={`flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-white/15 ${
+                        activeDrawer === "subtitles"
+                          ? "bg-white/15 text-indigo-300"
+                          : primarySubId
+                            ? "text-indigo-300"
+                            : "text-zinc-200 hover:text-white"
                       }`}
                       title="字幕"
                       aria-label="字幕"
                     >
-                      <Subtitles className="h-4 w-4" />
+                      <Subtitles className="h-[18px] w-[18px]" />
                     </button>
 
                     {/* Volume / Mute (desktop) */}
@@ -2676,14 +2677,14 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                         v.muted = !v.muted;
                         setMuted(v.muted);
                       }}
-                      className="hidden h-8 w-8 items-center justify-center rounded-lg hover:bg-white/15 sm:flex"
+                      className="hidden h-8 w-8 items-center justify-center rounded-lg text-zinc-200 transition hover:bg-white/15 hover:text-white sm:flex"
                       title="静音"
                       aria-label="静音"
                     >
                       {muted || volume === 0 ? (
-                        <VolumeX className="h-4 w-4" />
+                        <VolumeX className="h-[18px] w-[18px]" />
                       ) : (
-                        <Volume2 className="h-4 w-4" />
+                        <Volume2 className="h-[18px] w-[18px]" />
                       )}
                     </button>
 
@@ -2694,13 +2695,14 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                         e.stopPropagation();
                         void toggleFullscreen();
                       }}
-                      className="flex h-8 w-8 items-center justify-center rounded-lg hover:bg-white/15"
-                      aria-label={viewportFullscreen ? "Exit fullscreen" : "Fullscreen"}
+                      className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-200 transition hover:bg-white/15 hover:text-white"
+                      aria-label={viewportFullscreen ? "退出全屏" : "全屏"}
+                      title={viewportFullscreen ? "退出全屏" : "全屏"}
                     >
                       {viewportFullscreen ? (
-                        <Minimize className="h-4 w-4" />
+                        <Minimize className="h-[18px] w-[18px]" />
                       ) : (
-                        <Maximize className="h-4 w-4" />
+                        <Maximize className="h-[18px] w-[18px]" />
                       )}
                     </button>
                   </div>

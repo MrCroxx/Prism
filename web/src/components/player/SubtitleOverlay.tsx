@@ -290,7 +290,7 @@ export function SubtitleOverlay({
 
       {loadingSub && (
         <div className="pointer-events-none absolute right-4 top-14 z-20 rounded-md bg-black/70 px-2.5 py-1 text-[11px] text-zinc-300 backdrop-blur">
-          Loading subtitle...
+          字幕加载中...
         </div>
       )}
     </>
