@@ -1851,7 +1851,7 @@ impl Database {
     pub async fn list_groups_for_user(&self, user: &User) -> Result<Vec<MediaGroup>> {
         let rows = if user.role == UserRole::Admin {
             sqlx::query(
-                "SELECT g.id, g.name, g.description, g.created_at, g.updated_at,
+                "SELECT g.id, g.name, g.description, g.hide_from_continue_watching, g.created_at, g.updated_at,
                         (
                             (SELECT COUNT(*) FROM media_group_items gi
                              INNER JOIN media_items m ON m.id = gi.media_item_id
@@ -1890,7 +1890,7 @@ impl Database {
             .await?
         } else {
             sqlx::query(
-                "SELECT g.id, g.name, g.description, g.created_at, g.updated_at,
+                "SELECT g.id, g.name, g.description, g.hide_from_continue_watching, g.created_at, g.updated_at,
                         (
                             (SELECT COUNT(*) FROM media_group_items gi
                              INNER JOIN media_items m ON m.id = gi.media_item_id
@@ -1943,7 +1943,7 @@ impl Database {
     ) -> Result<Option<MediaGroup>> {
         let row = if user.role == UserRole::Admin {
             sqlx::query(
-                "SELECT g.id, g.name, g.description, g.created_at, g.updated_at,
+                "SELECT g.id, g.name, g.description, g.hide_from_continue_watching, g.created_at, g.updated_at,
                         (
                             (SELECT COUNT(*) FROM media_group_items gi
                              INNER JOIN media_items m ON m.id = gi.media_item_id
@@ -1982,7 +1982,7 @@ impl Database {
             .await?
         } else {
             sqlx::query(
-                "SELECT g.id, g.name, g.description, g.created_at, g.updated_at,
+                "SELECT g.id, g.name, g.description, g.hide_from_continue_watching, g.created_at, g.updated_at,
                         (
                             (SELECT COUNT(*) FROM media_group_items gi
                              INNER JOIN media_items m ON m.id = gi.media_item_id
@@ -2033,6 +2033,7 @@ impl Database {
         user: &User,
         name: &str,
         description: Option<&str>,
+        hide_from_continue_watching: bool,
     ) -> Result<MediaGroup> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -2053,13 +2054,14 @@ impl Database {
         let now = Utc::now().to_rfc3339();
 
         let res = sqlx::query(
-            "INSERT INTO media_groups (id, user_id, name, description, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO media_groups (id, user_id, name, description, hide_from_continue_watching, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&user.id)
         .bind(trimmed)
         .bind(desc)
+        .bind(if hide_from_continue_watching { 1 } else { 0 })
         .bind(&now)
         .bind(&now)
         .execute(&self.pool)
@@ -2087,6 +2089,7 @@ impl Database {
         group_id: &str,
         name: &str,
         description: Option<&str>,
+        hide_from_continue_watching: Option<bool>,
     ) -> Result<MediaGroup> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -2104,17 +2107,32 @@ impl Database {
             .filter(|s| !s.is_empty());
         let now = Utc::now().to_rfc3339();
 
-        let res = sqlx::query(
-            "UPDATE media_groups SET name = ?, description = ?, updated_at = ?
-             WHERE id = ? AND user_id = ?",
-        )
-        .bind(trimmed)
-        .bind(desc)
-        .bind(&now)
-        .bind(group_id)
-        .bind(&user.id)
-        .execute(&self.pool)
-        .await;
+        let res = if let Some(hide) = hide_from_continue_watching {
+            sqlx::query(
+                "UPDATE media_groups SET name = ?, description = ?, hide_from_continue_watching = ?, updated_at = ?
+                 WHERE id = ? AND user_id = ?",
+            )
+            .bind(trimmed)
+            .bind(desc)
+            .bind(if hide { 1 } else { 0 })
+            .bind(&now)
+            .bind(group_id)
+            .bind(&user.id)
+            .execute(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                "UPDATE media_groups SET name = ?, description = ?, updated_at = ?
+                 WHERE id = ? AND user_id = ?",
+            )
+            .bind(trimmed)
+            .bind(desc)
+            .bind(&now)
+            .bind(group_id)
+            .bind(&user.id)
+            .execute(&self.pool)
+            .await
+        };
 
         match res {
             Ok(done) => {
@@ -2704,6 +2722,9 @@ impl Database {
             id: row.try_get("id")?,
             name: row.try_get("name")?,
             description: row.try_get("description")?,
+            hide_from_continue_watching: row
+                .try_get::<i64, _>("hide_from_continue_watching")?
+                != 0,
             item_count: row.try_get("item_count")?,
             cover_item_id: row.try_get("cover_item_id")?,
             created_at: row.try_get("created_at")?,
@@ -2804,6 +2825,25 @@ impl Database {
                  INNER JOIN media_items m ON m.id = p.media_item_id
                  INNER JOIN libraries l ON l.id = m.library_id
                  WHERE p.user_id = ? AND p.completed = 0 AND p.position_ms > 5000
+                   AND NOT EXISTS (
+                       SELECT 1 FROM media_group_items gi
+                       INNER JOIN media_groups g ON g.id = gi.group_id
+                       WHERE g.user_id = p.user_id
+                         AND g.hide_from_continue_watching = 1
+                         AND gi.media_item_id = m.id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM media_group_folders gf
+                       INNER JOIN media_groups g ON g.id = gf.group_id
+                       WHERE g.user_id = p.user_id
+                         AND g.hide_from_continue_watching = 1
+                         AND gf.library_id = m.library_id
+                         AND (
+                             gf.folder_path = ''
+                             OR m.dir_path = gf.folder_path
+                             OR m.dir_path LIKE gf.folder_path || '/%'
+                         )
+                   )
                  ORDER BY p.updated_at DESC
                  LIMIT ?",
             )
@@ -2826,6 +2866,25 @@ impl Database {
                  INNER JOIN libraries l ON l.id = m.library_id
                  INNER JOIN user_library_access a ON a.library_id = m.library_id AND a.user_id = ?
                  WHERE p.user_id = ? AND p.completed = 0 AND p.position_ms > 5000
+                   AND NOT EXISTS (
+                       SELECT 1 FROM media_group_items gi
+                       INNER JOIN media_groups g ON g.id = gi.group_id
+                       WHERE g.user_id = p.user_id
+                         AND g.hide_from_continue_watching = 1
+                         AND gi.media_item_id = m.id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM media_group_folders gf
+                       INNER JOIN media_groups g ON g.id = gf.group_id
+                       WHERE g.user_id = p.user_id
+                         AND g.hide_from_continue_watching = 1
+                         AND gf.library_id = m.library_id
+                         AND (
+                             gf.folder_path = ''
+                             OR m.dir_path = gf.folder_path
+                             OR m.dir_path LIKE gf.folder_path || '/%'
+                         )
+                   )
                  ORDER BY p.updated_at DESC
                  LIMIT ?",
             )
@@ -2856,8 +2915,16 @@ impl Database {
         user_id: &str,
         prefs: &serde_json::Value,
     ) -> Result<serde_json::Value> {
+        let mut merged = self.get_user_preferences(user_id).await?;
+        if let (Some(dst), Some(src)) = (merged.as_object_mut(), prefs.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        } else {
+            merged = prefs.clone();
+        }
         let now = Utc::now().to_rfc3339();
-        let json = serde_json::to_string(prefs)?;
+        let json = serde_json::to_string(&merged)?;
         sqlx::query(
             "INSERT INTO user_preferences (user_id, prefs_json, updated_at) VALUES (?, ?, ?)
              ON CONFLICT(user_id) DO UPDATE SET prefs_json = excluded.prefs_json, updated_at = excluded.updated_at",
@@ -2867,7 +2934,7 @@ impl Database {
         .bind(&now)
         .execute(&self.pool)
         .await?;
-        Ok(prefs.clone())
+        Ok(merged)
     }
 
     fn row_to_item_summary(row: &sqlx::sqlite::SqliteRow) -> Result<MediaItemSummary> {
@@ -3138,15 +3205,19 @@ mod tests {
 
         // Per-user media groups with strict isolation
         let bob_group = db
-            .create_group(&bob, "Favorites", Some("Top picks"))
+            .create_group(&bob, "Favorites", Some("Top picks"), false)
             .await
             .unwrap();
         assert_eq!(bob_group.name, "Favorites");
         assert_eq!(bob_group.item_count, 0);
+        assert!(!bob_group.hide_from_continue_watching);
 
         // Duplicate group name for same user conflicts; different user can reuse the same name
-        assert!(db.create_group(&bob, "favorites", None).await.is_err());
-        let alice_group = db.create_group(&alice, "Favorites", None).await.unwrap();
+        assert!(db.create_group(&bob, "favorites", None, false).await.is_err());
+        let alice_group = db
+            .create_group(&alice, "Favorites", None, false)
+            .await
+            .unwrap();
 
         // Bob adds item_b to his group; Alice cannot add item_b (no library access) or see Bob's group
         let updated = db
@@ -3249,6 +3320,44 @@ mod tests {
         assert!(uncat2.folders.is_empty());
         assert_eq!(uncat2.items.len(), 1);
         assert_eq!(uncat2.items[0].id, item_b);
+
+        // Hide-from-continue-watching filters out both folder-grouped and direct-grouped items
+        let ep1_id = db
+            .browse_library(&bob, &lib_b.id, "AnimeSeries", "flat", None, "name", "all")
+            .await
+            .unwrap()
+            .items[0]
+            .id
+            .clone();
+        db.save_watch_progress(&bob, &item_b, 30_000, 120_000, false, Some(0), None, None)
+            .await
+            .unwrap();
+        db.save_watch_progress(&bob, &ep1_id, 45_000, 1_440_000, false, Some(0), None, None)
+            .await
+            .unwrap();
+        assert_eq!(db.list_continue_watching(&bob, 10).await.unwrap().len(), 2);
+
+        let hidden_group = db
+            .update_group(&bob, &bob_group.id, "Favorites", Some("Top picks"), Some(true))
+            .await
+            .unwrap();
+        assert!(hidden_group.hide_from_continue_watching);
+        let cw_after_folder_hide = db.list_continue_watching(&bob, 10).await.unwrap();
+        assert_eq!(cw_after_folder_hide.len(), 1);
+        assert_eq!(cw_after_folder_hide[0].id, item_b);
+
+        db.add_items_to_group(&bob, &bob_group.id, std::slice::from_ref(&item_b))
+            .await
+            .unwrap();
+        assert!(db.list_continue_watching(&bob, 10).await.unwrap().is_empty());
+
+        db.update_group(&bob, &bob_group.id, "Favorites", Some("Top picks"), Some(false))
+            .await
+            .unwrap();
+        assert_eq!(db.list_continue_watching(&bob, 10).await.unwrap().len(), 2);
+        db.remove_item_from_group(&bob, &bob_group.id, &item_b)
+            .await
+            .unwrap();
 
         db.remove_folder_from_group(&bob, &bob_group.id, &lib_b.id, "AnimeSeries")
             .await

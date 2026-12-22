@@ -349,6 +349,8 @@ pub struct MediaGroup {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    #[serde(default)]
+    pub hide_from_continue_watching: bool,
     pub item_count: i64,
     pub cover_item_id: Option<String>,
     pub created_at: String,

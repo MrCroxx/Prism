@@ -724,6 +724,8 @@ struct GroupPayload {
     name: String,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    hide_from_continue_watching: Option<bool>,
 }
 
 async fn create_group(
@@ -733,7 +735,12 @@ async fn create_group(
 ) -> ApiResult<Json<MediaGroup>> {
     let group = state
         .db
-        .create_group(&user, &req.name, req.description.as_deref())
+        .create_group(
+            &user,
+            &req.name,
+            req.description.as_deref(),
+            req.hide_from_continue_watching.unwrap_or(false),
+        )
         .await?;
     Ok(Json(group))
 }
@@ -746,7 +753,13 @@ async fn update_group(
 ) -> ApiResult<Json<MediaGroup>> {
     let group = state
         .db
-        .update_group(&user, &id, &req.name, req.description.as_deref())
+        .update_group(
+            &user,
+            &id,
+            &req.name,
+            req.description.as_deref(),
+            req.hide_from_continue_watching,
+        )
         .await?;
     Ok(Json(group))
 }

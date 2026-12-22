@@ -179,6 +179,7 @@ export const api = {
   ) =>
     request<WatchProgress>(`/api/v1/progress/${encodeURIComponent(itemId)}`, {
       method: "PUT",
+      keepalive: true,
       body: JSON.stringify(payload),
     }),
   clearProgress: (itemId: string) =>
@@ -195,15 +196,32 @@ export const api = {
   // Per-user Media Groups (Collections)
   listGroups: () => request<MediaGroup[]>("/api/v1/groups"),
   listGroupMemberships: () => request<GroupMemberships>("/api/v1/groups/memberships"),
-  createGroup: (name: string, description?: string | null) =>
+  createGroup: (
+    name: string,
+    description?: string | null,
+    hide_from_continue_watching = false
+  ) =>
     request<MediaGroup>("/api/v1/groups", {
       method: "POST",
-      body: JSON.stringify({ name, description: description ?? null }),
+      body: JSON.stringify({
+        name,
+        description: description ?? null,
+        hide_from_continue_watching,
+      }),
     }),
-  updateGroup: (id: string, name: string, description?: string | null) =>
+  updateGroup: (
+    id: string,
+    name: string,
+    description?: string | null,
+    hide_from_continue_watching?: boolean
+  ) =>
     request<MediaGroup>(`/api/v1/groups/${encodeURIComponent(id)}`, {
       method: "PUT",
-      body: JSON.stringify({ name, description: description ?? null }),
+      body: JSON.stringify({
+        name,
+        description: description ?? null,
+        ...(hide_from_continue_watching !== undefined ? { hide_from_continue_watching } : {}),
+      }),
     }),
   deleteGroup: (id: string) =>
     request<void>(`/api/v1/groups/${encodeURIComponent(id)}`, { method: "DELETE" }),

@@ -56,3 +56,27 @@
 .safe-bottom {
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
+
+/* Custom full-viewport fullscreen (never delegates to iOS native AVPlayer) */
+html.prism-fullscreen-active,
+html.prism-fullscreen-active body {
+  background-color: #000000 !important;
+  overflow: hidden !important;
+}
+
+.prism-fullscreen-root {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  z-index: 9999;
+  overflow: hidden;
+  background-color: #000000;
+}
+
+.prism-fullscreen-root:fullscreen,
+.prism-fullscreen-root:-webkit-full-screen {
+  width: 100%;
+  height: 100%;
+}
