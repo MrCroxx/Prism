@@ -14,6 +14,7 @@ import {
   Maximize,
   Minimize,
   Minus,
+  MonitorPlay,
   Pause,
   Play,
   Plus,
@@ -22,7 +23,6 @@ import {
   RotateCw,
   RotateCwSquare,
   SkipForward,
-  SlidersHorizontal,
   Subtitles,
   Sun,
   Unlock,
@@ -1428,6 +1428,17 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
   const bufferedPct =
     totalDurationSec > 0 ? Math.min(100, (bufferedAbs / totalDurationSec) * 100) : 0;
 
+  const qualityBadge =
+    qualityId === "auto"
+      ? "原画"
+      : qualityId.startsWith("1080p")
+        ? "1080P"
+        : qualityId.startsWith("720p")
+          ? "720P"
+          : qualityId.startsWith("480p")
+            ? "480P"
+            : "画质";
+
   const playMethodBadge =
     plan?.play_method === "direct_play"
       ? "Direct"
@@ -2594,29 +2605,32 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                           activeDrawer === "chapters" ? "bg-indigo-500/40 text-indigo-200" : ""
                         }`}
                         title="章节"
+                        aria-label="章节"
                       >
                         <Bookmark className="h-4 w-4" />
                       </button>
                     )}
 
-                    {/* Subtitles Drawer */}
+                    {/* Video Quality Drawer */}
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        toggleDrawer("subtitles");
+                        toggleDrawer("quality");
                       }}
-                      className={`flex h-8 w-8 items-center justify-center rounded-lg hover:bg-white/15 ${
-                        activeDrawer === "subtitles" || primarySubId
-                          ? "text-indigo-300"
-                          : "text-zinc-200"
+                      className={`flex h-8 items-center gap-1 rounded-lg px-2 text-[11px] font-semibold ring-1 transition sm:text-xs ${
+                        activeDrawer === "quality" || qualityId !== "auto"
+                          ? "bg-indigo-500/35 text-indigo-100 ring-indigo-400/50"
+                          : "bg-white/8 text-zinc-100 ring-white/12 hover:bg-white/18"
                       }`}
-                      title="字幕"
+                      title="画质"
+                      aria-label="画质"
                     >
-                      <Subtitles className="h-4 w-4" />
+                      <MonitorPlay className="hidden h-3.5 w-3.5 sm:inline" />
+                      {qualityBadge}
                     </button>
 
-                    {/* Audio Drawer */}
+                    {/* Audio Track Drawer */}
                     {audioStreams.length > 1 && (
                       <button
                         type="button"
@@ -2634,22 +2648,25 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                       </button>
                     )}
 
-                    {/* Quality Drawer */}
+                    {/* Subtitles Drawer */}
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        toggleDrawer("quality");
+                        toggleDrawer("subtitles");
                       }}
                       className={`flex h-8 w-8 items-center justify-center rounded-lg hover:bg-white/15 ${
-                        activeDrawer === "quality" ? "bg-indigo-500/40 text-indigo-200" : ""
+                        activeDrawer === "subtitles" || primarySubId
+                          ? "text-indigo-300"
+                          : "text-zinc-200"
                       }`}
-                      title="画质"
+                      title="字幕"
+                      aria-label="字幕"
                     >
-                      <SlidersHorizontal className="h-4 w-4" />
+                      <Subtitles className="h-4 w-4" />
                     </button>
 
-                    {/* Mute (desktop) */}
+                    {/* Volume / Mute (desktop) */}
                     <button
                       type="button"
                       onClick={(e) => {
@@ -2661,6 +2678,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                       }}
                       className="hidden h-8 w-8 items-center justify-center rounded-lg hover:bg-white/15 sm:flex"
                       title="静音"
+                      aria-label="静音"
                     >
                       {muted || volume === 0 ? (
                         <VolumeX className="h-4 w-4" />
