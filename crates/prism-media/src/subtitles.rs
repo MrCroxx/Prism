@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use encoding_rs::{BIG5, EUC_JP, EUC_KR, GB18030, SHIFT_JIS, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use prism_core::{PrismError, Result};
 use tokio::process::Command;
 
@@ -133,6 +134,133 @@ pub fn find_system_cjk_font() -> Option<PathBuf> {
     None
 }
 
+/// Locates a companion VobSub `.idx` file next to a `.sub` file (case-insensitive extension match).
+pub fn find_companion_idx(sub_path: &Path) -> Option<PathBuf> {
+    let dir = sub_path.parent()?;
+    let stem = sub_path.file_stem()?.to_str()?;
+
+    // Fast path: exact `.idx` or `.IDX`
+    let direct = dir.join(format!("{stem}.idx"));
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let upper = dir.join(format!("{stem}.IDX"));
+    if upper.is_file() {
+        return Some(upper);
+    }
+
+    // Fallback: case-insensitive scan in the same directory
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_idx = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("idx"))
+            .unwrap_or(false);
+        if !is_idx {
+            continue;
+        }
+        if let Some(cand_stem) = p.file_stem().and_then(|s| s.to_str()) {
+            if cand_stem.eq_ignore_ascii_case(stem) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Packages a VobSub `.idx` + `.sub` pair and selected `track_index` into a single binary payload
+/// for client-side Canvas decoding:
+/// `[4B magic "VOBS"][4B u32 BE track_index][4B u32 BE idx_utf8_len][idx_utf8_bytes][sub_bytes]`
+pub fn build_vobsub_bundle(track_index: u32, idx_bytes: &[u8], sub_bytes: &[u8]) -> Vec<u8> {
+    let idx_utf8 = decode_subtitle_text(idx_bytes, None);
+    let idx_raw = idx_utf8.as_bytes();
+    let mut out = Vec::with_capacity(12 + idx_raw.len() + sub_bytes.len());
+    out.extend_from_slice(b"VOBS");
+    out.extend_from_slice(&track_index.to_be_bytes());
+    out.extend_from_slice(&(idx_raw.len() as u32).to_be_bytes());
+    out.extend_from_slice(idx_raw);
+    out.extend_from_slice(sub_bytes);
+    out
+}
+
+/// Decodes raw text subtitle bytes (`.srt`, `.ass`, `.ssa`, `.vtt`, text `.sub`) into clean UTF-8.
+/// Handles UTF-8 (with or without BOM), UTF-16LE/BE (with or without BOM), GB18030/GBK,
+/// Big5, Shift_JIS, EUC-JP, EUC-KR, and Windows-1252 so legacy external subtitles never
+/// render as mojibake or fail to parse in the browser.
+pub fn decode_subtitle_text(bytes: &[u8], language_hint: Option<&str>) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+
+    // 1. Explicit BOM detection (UTF-8, UTF-16LE, UTF-16BE)
+    if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (decoded, _, _) = enc.decode(&bytes[bom_len..]);
+        return decoded.into_owned();
+    }
+
+    // 2. Heuristic BOM-less UTF-16 detection (NUL bytes are valid UTF-8, so check before from_utf8)
+    let sample_len = bytes.len().min(512);
+    let sample = &bytes[..sample_len];
+    if sample_len >= 4 && sample.contains(&0) {
+        let pairs = sample_len / 2;
+        let mut even_nuls = 0usize;
+        let mut odd_nuls = 0usize;
+        for i in 0..pairs {
+            if sample[i * 2] == 0 {
+                even_nuls += 1;
+            }
+            if sample[i * 2 + 1] == 0 {
+                odd_nuls += 1;
+            }
+        }
+        if odd_nuls * 4 > pairs && even_nuls * 20 < pairs {
+            let (decoded, _, _) = UTF_16LE.decode(bytes);
+            return decoded.into_owned();
+        }
+        if even_nuls * 4 > pairs && odd_nuls * 20 < pairs {
+            let (decoded, _, _) = UTF_16BE.decode(bytes);
+            return decoded.into_owned();
+        }
+    }
+
+    // 3. Fast path: valid UTF-8
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_string();
+    }
+
+    // 4. Legacy non-UTF-8 subtitle encodings prioritized by language hint
+    let hint = language_hint.unwrap_or("").to_lowercase();
+    let candidates: &[&'static encoding_rs::Encoding] = if hint.contains("hant")
+        || hint.contains("tw")
+        || hint.contains("hk")
+        || hint.contains("big5")
+    {
+        &[BIG5, GB18030, SHIFT_JIS, WINDOWS_1252]
+    } else if hint == "ja" || hint.contains("jp") {
+        &[SHIFT_JIS, EUC_JP, GB18030, WINDOWS_1252]
+    } else if hint == "ko" || hint.contains("kr") {
+        &[EUC_KR, GB18030, WINDOWS_1252]
+    } else {
+        &[GB18030, BIG5, SHIFT_JIS, WINDOWS_1252]
+    };
+
+    for enc in candidates {
+        let (decoded, had_errors) = enc.decode_without_bom_handling(bytes);
+        if !had_errors {
+            return decoded.into_owned();
+        }
+    }
+
+    // Fallback: best-effort GB18030 (or first candidate)
+    let (decoded, _) = candidates[0].decode_without_bom_handling(bytes);
+    decoded.into_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VttCue {
     start_ms: i64,
@@ -152,6 +280,13 @@ pub fn convert_subtitle_to_webvtt(raw: &str, codec: &str, offset_ms: i64) -> Str
 
     let mut cues = if is_ass {
         parse_ass_cues(cleaned)
+    } else if codec_lower == "sub" || looks_like_microdvd_or_subviewer(cleaned) {
+        let sub_cues = parse_text_sub_cues(cleaned);
+        if sub_cues.is_empty() {
+            parse_srt_or_vtt_cues(cleaned)
+        } else {
+            sub_cues
+        }
     } else {
         parse_srt_or_vtt_cues(cleaned)
     };
@@ -278,6 +413,130 @@ fn clean_ass_text(raw: &str) -> String {
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn looks_like_microdvd_or_subviewer(raw: &str) -> bool {
+    let mut non_empty = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    for line in non_empty.by_ref().take(12) {
+        if line.starts_with('{') && line.contains("}{") {
+            return true;
+        }
+        if line.eq_ignore_ascii_case("[SUBTITLE]") || line.eq_ignore_ascii_case("[INFORMATION]") {
+            return true;
+        }
+        if let Some((a, b)) = line.split_once(',') {
+            if parse_srt_vtt_time_ms(a).is_some() && parse_srt_vtt_time_ms(b).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_text_sub_cues(raw: &str) -> Vec<VttCue> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+
+    // Try MicroDVD: `{start_frame}{end_frame}Line 1|Line 2`
+    let mut fps = 23.976_f64;
+    let mut microdvd_cues = Vec::new();
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Some(first_end) = trimmed.find('}') else {
+            continue;
+        };
+        let rest = &trimmed[first_end + 1..];
+        if !rest.starts_with('{') {
+            continue;
+        }
+        let Some(second_end) = rest.find('}') else {
+            continue;
+        };
+        let Ok(start_frame) = trimmed[1..first_end].trim().parse::<u64>() else {
+            continue;
+        };
+        let Ok(end_frame) = rest[1..second_end].trim().parse::<u64>() else {
+            continue;
+        };
+        let text_raw = rest[second_end + 1..].trim();
+        if microdvd_cues.is_empty() && start_frame <= 1 && end_frame <= 1 {
+            if let Ok(parsed_fps) = text_raw.parse::<f64>() {
+                if (10.0..=120.0).contains(&parsed_fps) {
+                    fps = parsed_fps;
+                    continue;
+                }
+            }
+        }
+        if end_frame <= start_frame {
+            continue;
+        }
+        let cleaned = strip_braces_tags(text_raw)
+            .replace('|', "\n")
+            .trim()
+            .to_string();
+        if !cleaned.is_empty() {
+            microdvd_cues.push(VttCue {
+                start_ms: ((start_frame as f64 / fps) * 1000.0).round() as i64,
+                end_ms: ((end_frame as f64 / fps) * 1000.0).round() as i64,
+                text: cleaned,
+            });
+        }
+    }
+    if !microdvd_cues.is_empty() {
+        return microdvd_cues;
+    }
+
+    // Try SubViewer: `00:01:02.50,00:01:05.00\nLine 1[br]Line 2`
+    let mut subviewer_cues = Vec::new();
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.len() < 2 {
+            continue;
+        }
+        let Some((ts_idx, start_ms, end_ms)) = lines.iter().enumerate().find_map(|(i, l)| {
+            let (a, b) = l.split_once(',')?;
+            let s = parse_srt_vtt_time_ms(a.trim())?;
+            let e = parse_srt_vtt_time_ms(b.trim())?;
+            (e > s).then_some((i, s, e))
+        }) else {
+            continue;
+        };
+        let text = lines[ts_idx + 1..]
+            .join("\n")
+            .replace("[br]", "\n")
+            .replace("[BR]", "\n")
+            .trim()
+            .to_string();
+        if !text.is_empty() {
+            subviewer_cues.push(VttCue {
+                start_ms,
+                end_ms,
+                text,
+            });
+        }
+    }
+    subviewer_cues
+}
+
+fn strip_braces_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' && depth > 0 {
+            depth -= 1;
+        } else if depth == 0 {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn parse_srt_or_vtt_cues(raw: &str) -> Vec<VttCue> {
@@ -408,5 +667,42 @@ mod tests {
         let vtt = convert_subtitle_to_webvtt(ass, "ass", 500);
         assert!(vtt.contains("00:01:03.000 --> 00:01:05.500\n你好\n世界"));
         assert!(!vtt.contains("m 0 0"));
+    }
+
+    #[test]
+    fn decodes_gb18030_utf16le_and_utf8_bom_subtitles() {
+        // UTF-8 with BOM
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice("1\n00:00:01,000 --> 00:00:02,000\n你好世界\n".as_bytes());
+        assert_eq!(
+            decode_subtitle_text(&utf8_bom, None),
+            "1\n00:00:01,000 --> 00:00:02,000\n你好世界\n"
+        );
+
+        // GB18030 / GBK Simplified Chinese
+        let (gbk_bytes, _, _) = GB18030.encode("1\n00:00:01,000 --> 00:00:02,000\n外挂中文字幕\n");
+        assert_eq!(
+            decode_subtitle_text(&gbk_bytes, Some("zh-Hans")),
+            "1\n00:00:01,000 --> 00:00:02,000\n外挂中文字幕\n"
+        );
+
+        // UTF-16LE with BOM
+        let text = "1\n00:00:01,000 --> 00:00:02,000\n字幕测试\n";
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_subtitle_text(&utf16, None), text);
+    }
+
+    #[test]
+    fn converts_microdvd_and_subviewer_sub_to_webvtt() {
+        let microdvd = "{1}{1}25.000\n{25}{75}{y:i}Hello|World\n";
+        let vtt1 = convert_subtitle_to_webvtt(microdvd, "sub", 0);
+        assert!(vtt1.contains("00:00:01.000 --> 00:00:03.000\nHello\nWorld"));
+
+        let subviewer = "[INFORMATION]\n[TITLE]Test\n[SUBTITLE]\n\n00:00:02.50,00:00:05.00\nLine1[br]Line2\n";
+        let vtt2 = convert_subtitle_to_webvtt(subviewer, "sub", 0);
+        assert!(vtt2.contains("00:00:02.500 --> 00:00:05.000\nLine1\nLine2"));
     }
 }

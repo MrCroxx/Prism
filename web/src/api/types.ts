@@ -302,6 +302,7 @@ export interface SubtitleStylePrefs {
   bgOpacity: number;
   bottomMarginPx: number;
   outline: boolean;
+  styleVersion?: number;
 }
 
 export interface MediaGroup {

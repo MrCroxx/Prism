@@ -4,6 +4,7 @@ import { api } from "@/api/client";
 import type { SubtitleStylePrefs, SubtitleTrack } from "@/api/types";
 import { findActivePgsFrame, parsePgsSup, type PgsCueFrame } from "./pgsDecoder";
 import { getActiveTextCues, parseTextSubtitles, type TextCue } from "./textSubParser";
+import { parseVobSubBundle } from "./vobsubDecoder";
 
 interface SubtitleOverlayProps {
   videoRef: React.RefObject<HTMLVideoElement | null>;
@@ -17,10 +18,11 @@ interface SubtitleOverlayProps {
   stylePrefs: SubtitleStylePrefs;
 }
 
-function classifySubtitle(codec: string): "ass" | "pgs" | "text" {
+function classifySubtitle(codec: string): "ass" | "pgs" | "vobsub" | "text" {
   const c = codec.toLowerCase();
   if (c === "ass" || c === "ssa") return "ass";
-  if (c === "hdmv_pgs_subtitle" || c === "pgssub" || c === "sup" || c === "sub") return "pgs";
+  if (c === "vobsub" || c === "dvd_subtitle") return "vobsub";
+  if (c === "hdmv_pgs_subtitle" || c === "pgssub" || c === "sup") return "pgs";
   return "text";
 }
 
@@ -113,12 +115,12 @@ export function SubtitleOverlay({
               setPrimaryTextCues(parseAssDialogueAsText(await res.text()));
             }
           }
-        } else if (kind === "pgs") {
+        } else if (kind === "pgs" || kind === "vobsub") {
           const res = await fetch(subUrl, { credentials: "include" });
-          if (!res.ok) throw new Error("Failed to fetch PGS subtitle");
+          if (!res.ok) throw new Error("Failed to fetch bitmap subtitle");
           const buf = await res.arrayBuffer();
           if (cancelled) return;
-          setPgsFrames(parsePgsSup(buf));
+          setPgsFrames(kind === "vobsub" ? parseVobSubBundle(buf) : parsePgsSup(buf));
         } else {
           const res = await fetch(subUrl, { credentials: "include" });
           if (!res.ok) throw new Error("Failed to fetch text subtitle");
@@ -154,7 +156,7 @@ export function SubtitleOverlay({
     if (!secondaryTrack || secondaryTrack.id === primaryTrack?.id) return;
 
     const kind = classifySubtitle(secondaryTrack.codec);
-    if (kind === "pgs") return; // Secondary slot supports text/SRT/VTT/ASS-text
+    if (kind === "pgs" || kind === "vobsub") return; // Secondary slot supports text/SRT/VTT/ASS-text
 
     const subUrl = `/api/v1/subtitles/${encodeURIComponent(secondaryTrack.id)}`;
     (async () => {
@@ -213,13 +215,19 @@ export function SubtitleOverlay({
   const activeSecondary =
     secondaryTextCues.length > 0 ? getActiveTextCues(secondaryTextCues, effectiveTime) : [];
 
-  const textShadow = stylePrefs.outline
-    ? "0 2px 4px rgba(0,0,0,0.95), 0 0 2px rgba(0,0,0,0.95), 1px 0 0 #000, -1px 0 0 #000, 0 1px 0 #000, 0 -1px 0 #000"
-    : "0 2px 4px rgba(0,0,0,0.85)";
+  const hasBgBox = stylePrefs.bgOpacity > 0.01;
+  const primaryStrokePx = Math.max(2.6, Math.round(stylePrefs.fontSizePx * 0.16 * 10) / 10);
+  const secondaryFontPx = Math.max(14, Math.round(stylePrefs.fontSizePx * 0.82));
+  const secondaryStrokePx = Math.max(2.2, Math.round(secondaryFontPx * 0.16 * 10) / 10);
+
+  const outlineShadow =
+    "0 2px 6px rgba(0, 0, 0, 0.88), 0 0 3px rgba(0, 0, 0, 0.92), 0 1px 2px rgba(0, 0, 0, 0.95)";
+  const plainShadow = "0 2px 5px rgba(0, 0, 0, 0.85)";
+  const textShadow = stylePrefs.outline ? outlineShadow : plainShadow;
 
   return (
     <>
-      {/* Blu-ray PGS bitmap canvas layer */}
+      {/* Blu-ray PGS / DVD VobSub bitmap canvas layer */}
       {pgsFrames.length > 0 && (
         <canvas
           ref={pgsCanvasRef}
@@ -227,20 +235,28 @@ export function SubtitleOverlay({
         />
       )}
 
-      {/* Unified SRT/VTT + Dual-Subtitle DOM overlay */}
+      {/* Unified SRT/VTT/SUB + Dual-Subtitle DOM overlay (cinema stroke outline, no ugly box by default) */}
       {(activePrimary.length > 0 || activeSecondary.length > 0) && (
         <div
-          className="pointer-events-none absolute inset-x-4 z-10 flex flex-col items-center gap-1.5 text-center"
+          className="pointer-events-none absolute inset-x-4 z-10 flex flex-col items-center gap-1 text-center"
           style={{ bottom: `${stylePrefs.bottomMarginPx}px` }}
         >
           {activeSecondary.map((cue, idx) => (
             <div
               key={`sec-${idx}`}
-              className="max-w-[90%] whitespace-pre-line rounded-md px-2.5 py-0.5 leading-snug"
+              className={`max-w-[90%] whitespace-pre-line font-semibold leading-snug tracking-[0.01em] ${
+                hasBgBox ? "rounded-md px-2.5 py-0.5" : "px-2 py-0.5"
+              }`}
               style={{
-                fontSize: `${Math.max(13, Math.round(stylePrefs.fontSizePx * 0.82))}px`,
-                color: "#e4e4e7",
-                backgroundColor: `rgba(0, 0, 0, ${stylePrefs.bgOpacity})`,
+                fontSize: `${secondaryFontPx}px`,
+                color: "#f4f4f5",
+                backgroundColor: hasBgBox
+                  ? `rgba(0, 0, 0, ${stylePrefs.bgOpacity})`
+                  : "transparent",
+                WebkitTextStroke: stylePrefs.outline
+                  ? `${secondaryStrokePx}px rgba(0, 0, 0, 0.92)`
+                  : undefined,
+                paintOrder: stylePrefs.outline ? "stroke fill" : undefined,
                 textShadow,
               }}
             >
@@ -250,11 +266,19 @@ export function SubtitleOverlay({
           {activePrimary.map((cue, idx) => (
             <div
               key={`pri-${idx}`}
-              className="max-w-[92%] whitespace-pre-line rounded-md px-3 py-1 font-medium leading-snug"
+              className={`max-w-[92%] whitespace-pre-line font-semibold leading-snug tracking-[0.01em] ${
+                hasBgBox ? "rounded-md px-3 py-1" : "px-2 py-0.5"
+              }`}
               style={{
                 fontSize: `${stylePrefs.fontSizePx}px`,
                 color: stylePrefs.color,
-                backgroundColor: `rgba(0, 0, 0, ${stylePrefs.bgOpacity})`,
+                backgroundColor: hasBgBox
+                  ? `rgba(0, 0, 0, ${stylePrefs.bgOpacity})`
+                  : "transparent",
+                WebkitTextStroke: stylePrefs.outline
+                  ? `${primaryStrokePx}px rgba(0, 0, 0, 0.94)`
+                  : undefined,
+                paintOrder: stylePrefs.outline ? "stroke fill" : undefined,
                 textShadow,
               }}
             >
@@ -266,7 +290,7 @@ export function SubtitleOverlay({
 
       {loadingSub && (
         <div className="pointer-events-none absolute right-4 top-14 z-20 rounded-md bg-black/70 px-2.5 py-1 text-[11px] text-zinc-300 backdrop-blur">
-          Loading subtitle...
+          字幕加载中...
         </div>
       )}
     </>

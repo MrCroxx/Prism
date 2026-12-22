@@ -893,11 +893,18 @@ export function HomePage({
                       key={m}
                       type="button"
                       onClick={() => goTo({ mode: m, page: 1 })}
+                      title={
+                        m === "smart"
+                          ? "Smart: unwrap single-video folders"
+                          : m === "folders"
+                            ? "Folders: strict directory hierarchy"
+                            : "Flat: show all videos recursively"
+                      }
                       className={`rounded-md px-2.5 font-medium transition ${
                         mode === m ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
                       }`}
                     >
-                      {m === "smart" ? "Smart" : m === "folders" ? "Folders" : "All"}
+                      {m === "smart" ? "Smart" : m === "folders" ? "Folders" : "Flat"}
                     </button>
                   ))}
                 </div>

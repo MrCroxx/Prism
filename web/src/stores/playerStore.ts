@@ -12,19 +12,22 @@ export interface QualityPreset {
 }
 
 export const QUALITY_PRESETS: QualityPreset[] = [
-  { id: "auto", label: "Auto / Original", maxHeight: null, maxBitrateBps: null },
-  { id: "1080p-12m", label: "1080p · 12 Mbps", maxHeight: 1080, maxBitrateBps: 12_000_000 },
-  { id: "1080p-6m", label: "1080p · 6 Mbps", maxHeight: 1080, maxBitrateBps: 6_000_000 },
-  { id: "720p-3m", label: "720p · 3 Mbps", maxHeight: 720, maxBitrateBps: 3_000_000 },
-  { id: "480p-1.5m", label: "480p · 1.5 Mbps", maxHeight: 480, maxBitrateBps: 1_500_000 },
+  { id: "auto", label: "原画", maxHeight: null, maxBitrateBps: null },
+  { id: "1080p-12m", label: "1080P · 12M", maxHeight: 1080, maxBitrateBps: 12_000_000 },
+  { id: "1080p-6m", label: "1080P · 6M", maxHeight: 1080, maxBitrateBps: 6_000_000 },
+  { id: "720p-3m", label: "720P · 3M", maxHeight: 720, maxBitrateBps: 3_000_000 },
+  { id: "480p-1.5m", label: "480P · 1.5M", maxHeight: 480, maxBitrateBps: 1_500_000 },
 ];
 
+export const SUBTITLE_STYLE_VERSION = 2;
+
 export const DEFAULT_SUBTITLE_STYLE: SubtitleStylePrefs = {
-  fontSizePx: 22,
+  fontSizePx: 24,
   color: "#ffffff",
-  bgOpacity: 0.45,
+  bgOpacity: 0,
   bottomMarginPx: 44,
   outline: true,
+  styleVersion: SUBTITLE_STYLE_VERSION,
 };
 
 interface PlayerState {

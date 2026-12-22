@@ -12,9 +12,10 @@ use prism_core::models::{
 };
 use prism_core::PrismError;
 use prism_media::{
-    convert_subtitle_to_webvtt, decide_playback, ensure_extracted_fonts,
-    ensure_extracted_subtitle, ensure_trickplay, find_system_cjk_font, trickplay_sprite_path,
-    ClientCapabilities, PlayMethod, PlaybackDecision, TrickplayManifest,
+    build_vobsub_bundle, convert_subtitle_to_webvtt, decide_playback, decode_subtitle_text,
+    ensure_extracted_fonts, ensure_extracted_subtitle, ensure_trickplay, find_companion_idx,
+    find_system_cjk_font, trickplay_sprite_path, ClientCapabilities, PlayMethod, PlaybackDecision,
+    TrickplayManifest,
 };
 use prism_metadata::providers::{search_bangumi, search_tmdb, ProviderConfig};
 use serde::{Deserialize, Serialize};
@@ -233,7 +234,9 @@ async fn get_subtitle_content(
             ApiError(PrismError::NotFound("subtitle path missing".to_string()))
         })?);
         let ct = match track.codec.to_lowercase().as_str() {
-            "sup" | "sub" | "pgssub" | "hdmv_pgs_subtitle" => "application/octet-stream",
+            "sup" | "vobsub" | "dvd_subtitle" | "pgssub" | "hdmv_pgs_subtitle" => {
+                "application/octet-stream"
+            }
             "vtt" => "text/vtt; charset=utf-8",
             _ => "text/plain; charset=utf-8",
         };
@@ -244,38 +247,75 @@ async fn get_subtitle_content(
         .await
         .map_err(|_| ApiError(PrismError::NotFound("subtitle file unavailable".to_string())))?;
 
+    let codec_lower = track.codec.to_lowercase();
+    let cache_control = if track.source == "external" {
+        "private, no-cache"
+    } else {
+        "private, max-age=86400"
+    };
+
+    // VobSub (`.idx` + `.sub`): bundle companion `.idx` + `.sub` + track index into a single binary payload
+    if codec_lower == "vobsub" {
+        let idx_path = find_companion_idx(&target_path).ok_or_else(|| {
+            ApiError(PrismError::NotFound(
+                "companion VobSub .idx file unavailable".to_string(),
+            ))
+        })?;
+        let idx_bytes = tokio::fs::read(&idx_path).await.map_err(|_| {
+            ApiError(PrismError::NotFound(
+                "companion VobSub .idx file unreadable".to_string(),
+            ))
+        })?;
+        let track_idx = track.stream_index.unwrap_or(0).max(0) as u32;
+        let bundle = build_vobsub_bundle(track_idx, &idx_bytes, &bytes);
+        let mut resp = bundle.into_response();
+        resp.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+        return Ok(resp);
+    }
+
     let want_vtt = query
         .format
         .as_deref()
         .map(|f| f.eq_ignore_ascii_case("vtt"))
         .unwrap_or(false);
     let is_bitmap_sub = matches!(
-        track.codec.to_lowercase().as_str(),
-        "sup" | "sub" | "pgssub" | "hdmv_pgs_subtitle"
+        codec_lower.as_str(),
+        "sup" | "pgssub" | "hdmv_pgs_subtitle" | "dvd_subtitle"
     );
 
-    if want_vtt && !is_bitmap_sub {
-        let raw = String::from_utf8_lossy(&bytes);
-        let vtt = convert_subtitle_to_webvtt(&raw, &track.codec, query.offset_ms.unwrap_or(0));
-        let mut resp = vtt.into_response();
-        resp.headers_mut().insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("text/vtt; charset=utf-8"),
-        );
-        resp.headers_mut().insert(
-            CACHE_CONTROL,
-            HeaderValue::from_static("private, max-age=3600"),
-        );
+    if !is_bitmap_sub {
+        let decoded = decode_subtitle_text(&bytes, track.language.as_deref());
+        if want_vtt {
+            let vtt =
+                convert_subtitle_to_webvtt(&decoded, &track.codec, query.offset_ms.unwrap_or(0));
+            let mut resp = vtt.into_response();
+            resp.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/vtt; charset=utf-8"),
+            );
+            resp.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+            return Ok(resp);
+        }
+
+        let mut resp = decoded.into_response();
+        resp.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
         return Ok(resp);
     }
 
     let mut resp = bytes.into_response();
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp.headers_mut().insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=86400"),
-    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
     Ok(resp)
 }
 
@@ -338,9 +378,14 @@ async fn upload_subtitle(
         .and_then(|e| e.to_str())
         .map(|s| s.to_lowercase())
         .unwrap_or_else(|| "srt".to_string());
-    if !matches!(ext.as_str(), "ass" | "ssa" | "srt" | "vtt" | "sup") {
+    if !matches!(ext.as_str(), "ass" | "ssa" | "srt" | "vtt" | "sup" | "sub") {
         return Err(ApiError(PrismError::BadRequest(
-            "supported subtitle formats: .ass, .ssa, .srt, .vtt, .sup".to_string(),
+            "supported subtitle formats: .ass, .ssa, .srt, .vtt, .sup, .sub".to_string(),
+        )));
+    }
+    if ext == "sub" && prism_scanner::parser::looks_like_binary_sub(&bytes) {
+        return Err(ApiError(PrismError::BadRequest(
+            "binary VobSub .sub requires its paired .idx file in the video folder; text .sub (MicroDVD/SubViewer) can be uploaded directly".to_string(),
         )));
     }
 

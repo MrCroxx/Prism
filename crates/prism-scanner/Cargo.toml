@@ -10,5 +10,6 @@ prism-media = { path = "../prism-media" }
 regex.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+unicode-normalization.workspace = true
 walkdir.workspace = true
 xxhash-rust.workspace = true
