@@ -42,6 +42,7 @@ import {
   type MediaMenuAction,
 } from "@/components/MediaActionMenu";
 import { FolderCard, MediaCard, MediaListRow } from "@/components/MediaCard";
+import { useI18n } from "@/i18n";
 import { computeCollisionDiffs } from "@/utils/versionDiff";
 import { clearLocalProgress, saveLocalProgress } from "@/utils/watchProgress";
 
@@ -76,6 +77,7 @@ export function HomePage({
   mode: BrowseMode;
   page: number;
 }) {
+  const { t } = useI18n();
   const qc = useQueryClient();
   const user = qc.getQueryData<User>(["me"]);
   const isAdmin = user?.role === "admin";
@@ -388,9 +390,9 @@ export function HomePage({
               qc.invalidateQueries({ queryKey: ["continue-watching"] }),
               qc.invalidateQueries({ queryKey: ["item-groups", action.item.id] }),
             ]);
-            showToast("Removed from group");
+            showToast(t("toast.removedFromGroup"));
           } catch {
-            showToast("Failed to remove from group");
+            showToast(t("toast.removeFromGroupFailed"));
           }
           return;
         case "mark_watched": {
@@ -410,9 +412,9 @@ export function HomePage({
               invalidateProgressAndViews(),
               qc.invalidateQueries({ queryKey: ["item", action.item.id] }),
             ]);
-            showToast("Marked as watched");
+            showToast(t("toast.markedWatched"));
           } catch {
-            showToast("Failed to update watch status");
+            showToast(t("toast.updateWatchStatusFailed"));
           }
           return;
         }
@@ -426,10 +428,12 @@ export function HomePage({
               qc.invalidateQueries({ queryKey: ["item", action.item.id] }),
             ]);
             showToast(
-              action.type === "mark_unwatched" ? "Marked as unwatched" : "Watch progress reset"
+              action.type === "mark_unwatched"
+                ? t("toast.markedUnwatched")
+                : t("toast.progressReset")
             );
           } catch {
-            showToast("Failed to reset progress");
+            showToast(t("toast.progressResetFailed"));
           }
           return;
         case "open_folder":
@@ -457,9 +461,9 @@ export function HomePage({
           const url = `${window.location.origin}/watch/${encodeURIComponent(action.item.id)}`;
           try {
             await navigator.clipboard.writeText(url);
-            showToast("Link copied");
+            showToast(t("toast.linkCopied"));
           } catch {
-            showToast("Copy failed");
+            showToast(t("toast.copyFailed"));
           }
           return;
         }
@@ -501,9 +505,9 @@ export function HomePage({
                 queryKey: ["folder-groups", action.folder.library_id, action.folder.path],
               }),
             ]);
-            showToast("Removed folder from group");
+            showToast(t("toast.removedFolderFromGroup"));
           } catch {
-            showToast("Failed to remove folder from group");
+            showToast(t("toast.removeFolderFailed"));
           }
           return;
         case "rename":
@@ -542,15 +546,15 @@ export function HomePage({
   );
 
   if (librariesQuery.isLoading && !browseQuery.data && !groupItemsQuery.data) {
-    return <div className="py-16 text-center text-sm text-zinc-500">Loading...</div>;
+    return <div className="py-16 text-center text-sm text-zinc-500">{t("common.loading")}</div>;
   }
 
   if (libraries.length === 0 && !librariesQuery.isLoading) {
     return (
       <div className="rounded-2xl border border-dashed border-zinc-800 py-16 text-center text-sm text-zinc-500">
-        No libraries.{" "}
+        {t("home.noLibraries")}{" "}
         <Link to="/admin" className="text-indigo-400 hover:underline">
-          Settings
+          {t("nav.settings")}
         </Link>
       </div>
     );
@@ -610,7 +614,7 @@ export function HomePage({
       {showContinue && (
         <section className="space-y-3">
           <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            Continue Watching
+            {t("home.continueWatching")}
           </h2>
           <div className="grid grid-cols-2 gap-x-4 gap-y-5 sm:grid-cols-3 lg:grid-cols-5">
             {continueItems.slice(0, 5).map((item) => (
@@ -633,7 +637,7 @@ export function HomePage({
           <aside className="hidden w-64 shrink-0 lg:block">
             <div className="sticky top-20 flex max-h-[calc(100vh-6rem)] flex-col overflow-hidden rounded-2xl border border-zinc-700/80 bg-zinc-900/75 shadow-lg shadow-black/40 ring-1 ring-white/[0.06]">
               <div className="flex shrink-0 items-center justify-between border-b border-zinc-800 px-4 py-2.5">
-                <span className="text-xs font-semibold text-zinc-300">Folders</span>
+                <span className="text-xs font-semibold text-zinc-300">{t("home.folders")}</span>
                 <button
                   type="button"
                   onClick={() => setTreeOpen(false)}
@@ -652,7 +656,7 @@ export function HomePage({
                       : "text-zinc-300 hover:bg-zinc-800/70"
                   }`}
                 >
-                  <span className="truncate">{data?.library?.name ?? "Root"}</span>
+                  <span className="truncate">{data?.library?.name ?? t("home.root")}</span>
                   <span className="tabular-nums text-zinc-500">
                     {data?.library?.item_count ?? 0}
                   </span>
@@ -684,7 +688,7 @@ export function HomePage({
               onClick={(e) => e.stopPropagation()}
             >
               <div className="mb-3 flex items-center justify-between">
-                <span className="text-sm font-semibold text-white">Folders</span>
+                <span className="text-sm font-semibold text-white">{t("home.folders")}</span>
                 <button
                   type="button"
                   onClick={() => setTreeOpen(false)}
@@ -703,7 +707,7 @@ export function HomePage({
                   path === "" ? "bg-indigo-500/20 text-indigo-200" : "text-zinc-300"
                 }`}
               >
-                <span>{data?.library?.name ?? "Root"}</span>
+                <span>{data?.library?.name ?? t("home.root")}</span>
                 <span className="tabular-nums text-zinc-500">
                   {data?.library?.item_count ?? 0}
                 </span>
@@ -743,7 +747,7 @@ export function HomePage({
                         : "text-zinc-400 hover:text-zinc-200"
                     }`}
                   >
-                    <span>All</span>
+                    <span>{t("common.all")}</span>
                     <span className="tabular-nums text-[10px] text-zinc-500">
                       {totalAllItems}
                     </span>
@@ -778,7 +782,7 @@ export function HomePage({
                       ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-300"
                       : "border-zinc-800 bg-zinc-900/70 text-zinc-400 hover:text-white"
                   }`}
-                  title="Folder tree"
+                  title={t("home.folderTree")}
                 >
                   <FolderTree className="h-4 w-4" />
                 </button>
@@ -794,7 +798,7 @@ export function HomePage({
                         onClick={() => goTo({ group: "", source: "", path: "", page: 1 })}
                         className="shrink-0 text-zinc-400 hover:text-zinc-200"
                       >
-                        All
+                        {t("common.all")}
                       </button>
                       <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-600" />
                     </>
@@ -839,7 +843,7 @@ export function HomePage({
                           ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-300"
                           : "border-zinc-800 text-zinc-400 hover:text-white"
                       }`}
-                      title="Add this folder to group"
+                      title={t("home.addFolderToGroup")}
                     >
                       <FolderPlus className="h-3 w-3" />
                       {(folderMemberships[
@@ -864,7 +868,7 @@ export function HomePage({
                           ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-300"
                           : "border-zinc-800 text-zinc-400 hover:text-white"
                       }`}
-                      title="Edit folder title & version note"
+                      title={t("home.editFolderTitle")}
                     >
                       <Pencil className="h-3 w-3" />
                     </button>
@@ -881,7 +885,7 @@ export function HomePage({
                   type="search"
                   value={filterInput}
                   onChange={(e) => setFilterInput(e.target.value)}
-                  placeholder="Search..."
+                  placeholder={t("home.searchPlaceholder")}
                   className="h-8 w-36 rounded-lg border border-zinc-700/80 bg-zinc-900/90 pl-8 pr-2.5 text-xs text-white placeholder-zinc-500 outline-none focus:w-52 focus:border-indigo-500 sm:w-44"
                 />
               </div>
@@ -895,16 +899,20 @@ export function HomePage({
                       onClick={() => goTo({ mode: m, page: 1 })}
                       title={
                         m === "smart"
-                          ? "Smart: unwrap single-video folders"
+                          ? t("home.mode.smartTip")
                           : m === "folders"
-                            ? "Folders: strict directory hierarchy"
-                            : "Flat: show all videos recursively"
+                            ? t("home.mode.foldersTip")
+                            : t("home.mode.flatTip")
                       }
                       className={`rounded-md px-2.5 font-medium transition ${
                         mode === m ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
                       }`}
                     >
-                      {m === "smart" ? "Smart" : m === "folders" ? "Folders" : "Flat"}
+                      {m === "smart"
+                        ? t("home.mode.smart")
+                        : m === "folders"
+                          ? t("home.mode.folders")
+                          : t("home.mode.flat")}
                     </button>
                   ))}
                 </div>
@@ -914,23 +922,23 @@ export function HomePage({
                 value={sort}
                 onChange={(e) => changeSort(e.target.value as SortKey)}
                 className="h-8 rounded-lg border border-zinc-700/80 bg-zinc-900/90 px-2 text-xs text-zinc-200 outline-none"
-                title="Sort by"
+                title={t("home.sortBy")}
               >
-                <option value="recent">Recent</option>
-                <option value="name">Name</option>
-                <option value="size">Size</option>
-                <option value="duration">Duration</option>
+                <option value="recent">{t("home.sort.recent")}</option>
+                <option value="name">{t("home.sort.name")}</option>
+                <option value="size">{t("home.sort.size")}</option>
+                <option value="duration">{t("home.sort.duration")}</option>
               </select>
 
               <select
                 value={pageSize}
                 onChange={(e) => changePageSize(Number(e.target.value))}
                 className="h-8 rounded-lg border border-zinc-700/80 bg-zinc-900/90 px-2 text-xs tabular-nums text-zinc-200 outline-none"
-                title="Items per page"
+                title={t("home.itemsPerPage")}
               >
                 {PAGE_SIZE_OPTIONS.map((n) => (
                   <option key={n} value={n}>
-                    {n} / page
+                    {t("home.perPage", { n })}
                   </option>
                 ))}
               </select>
@@ -939,7 +947,7 @@ export function HomePage({
                 type="button"
                 onClick={() => setLayout(layout === "grid" ? "list" : "grid")}
                 className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700/80 bg-zinc-900/90 text-zinc-300 hover:border-zinc-600 hover:text-white"
-                title={layout === "grid" ? "List view" : "Grid view"}
+                title={layout === "grid" ? t("home.listView") : t("home.gridView")}
               >
                 {layout === "grid" ? (
                   <List className="h-4 w-4" />
@@ -955,7 +963,7 @@ export function HomePage({
             <div className="flex flex-wrap items-center gap-2">
               <div
                 className="inline-flex h-7 items-center rounded-lg border border-zinc-800 bg-zinc-900/80 p-0.5 text-xs"
-                title="Default view"
+                title={t("home.defaultView")}
               >
                 <button
                   type="button"
@@ -970,7 +978,7 @@ export function HomePage({
                       : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  All
+                  {t("common.all")}
                 </button>
                 <button
                   type="button"
@@ -985,7 +993,7 @@ export function HomePage({
                       : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  Uncategorized
+                  {t("home.uncategorized")}
                 </button>
               </div>
 
@@ -1029,8 +1037,8 @@ export function HomePage({
                             ? "border-indigo-500/30 text-indigo-300/80 hover:bg-indigo-500/25 hover:text-white"
                             : "border-zinc-800 text-zinc-500 hover:bg-zinc-800/90 hover:text-zinc-200"
                         }`}
-                        aria-label={`${g.name} settings`}
-                        title={`${g.name} settings`}
+                        aria-label={t("home.groupSettings", { name: g.name })}
+                        title={t("home.groupSettings", { name: g.name })}
                       >
                         <Settings className="h-3 w-3" />
                       </button>
@@ -1043,7 +1051,7 @@ export function HomePage({
                   className="inline-flex h-7 items-center gap-1 rounded-lg border border-dashed border-zinc-800 px-2.5 text-xs text-zinc-400 transition hover:border-zinc-600 hover:text-zinc-200"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  New
+                  {t("common.new")}
                 </button>
               </div>
             </div>
@@ -1074,7 +1082,7 @@ export function HomePage({
                       type="text"
                       value={folderTitleInput}
                       onChange={(e) => setFolderTitleInput(e.target.value)}
-                      placeholder="Title"
+                      placeholder={t("dialog.title")}
                       className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-white outline-none focus:border-indigo-500"
                     />
                     <button
@@ -1085,7 +1093,7 @@ export function HomePage({
                         setFolderOrigInput(a);
                       }}
                       className="flex h-9 items-center justify-center rounded-lg border border-zinc-800 px-2.5 text-zinc-400 hover:text-white"
-                      title="Swap titles"
+                      title={t("dialog.swapTitles")}
                     >
                       <ArrowLeftRight className="h-3.5 w-3.5" />
                     </button>
@@ -1093,7 +1101,7 @@ export function HomePage({
                       type="text"
                       value={folderOrigInput}
                       onChange={(e) => setFolderOrigInput(e.target.value)}
-                      placeholder="Original title"
+                      placeholder={t("dialog.originalTitle")}
                       className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-white outline-none focus:border-indigo-500"
                     />
                   </div>
@@ -1102,7 +1110,7 @@ export function HomePage({
                       type="text"
                       value={folderNoteInput}
                       onChange={(e) => setFolderNoteInput(e.target.value)}
-                      placeholder="Version note"
+                      placeholder={t("dialog.versionNote")}
                       className="min-w-[200px] flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-white outline-none focus:border-indigo-500"
                     />
                     <button
@@ -1120,7 +1128,7 @@ export function HomePage({
                       className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-400"
                     >
                       <Check className="h-3.5 w-3.5" />
-                      Save
+                      {t("common.save")}
                     </button>
                     <button
                       type="button"
@@ -1135,10 +1143,10 @@ export function HomePage({
                         })
                       }
                       className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-white"
-                      title="Reset to automatic name"
+                      title={t("dialog.resetAutoName")}
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
-                      Reset
+                      {t("common.reset")}
                     </button>
                   </div>
                 </div>
@@ -1149,7 +1157,7 @@ export function HomePage({
           {/* Grid or List */}
           {allEntries.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-zinc-800/80 py-14 text-center text-sm text-zinc-500">
-              No items
+              {t("home.noItems")}
             </div>
           ) : layout === "grid" ? (
             <div className="grid grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
@@ -1308,10 +1316,14 @@ export function HomePage({
           group={groupFormState.group}
           onClose={() => setGroupFormState({ open: false, group: null })}
           onSaved={(saved) => {
-            showToast(groupFormState.group ? "Group updated" : `Created "${saved.name}"`);
+            showToast(
+              groupFormState.group
+                ? t("toast.groupUpdated")
+                : t("toast.groupCreated", { name: saved.name })
+            );
           }}
           onDeleted={(deletedId) => {
-            showToast("Group deleted");
+            showToast(t("toast.groupDeleted"));
             if (activeGroupId === deletedId) {
               goTo({ group: "", source: "", path: "", page: 1 });
             }
@@ -1370,6 +1382,7 @@ function PaginationBar({
   total: number;
   onChange: (page: number) => void;
 }) {
+  const { t } = useI18n();
   const [jumpValue, setJumpValue] = useState("");
   const pages = buildPageNumbers(current, total);
 
@@ -1392,7 +1405,7 @@ function PaginationBar({
           disabled={current <= 1}
           onClick={() => onChange(current - 1)}
           className="flex h-9 w-9 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900/70 text-zinc-300 transition hover:border-zinc-700 hover:text-white disabled:opacity-30"
-          aria-label="Previous page"
+          aria-label={t("home.prevPage")}
         >
           <ChevronLeft className="h-4 w-4" />
         </button>
@@ -1423,7 +1436,7 @@ function PaginationBar({
           disabled={current >= total}
           onClick={() => onChange(current + 1)}
           className="flex h-9 w-9 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900/70 text-zinc-300 transition hover:border-zinc-700 hover:text-white disabled:opacity-30"
-          aria-label="Next page"
+          aria-label={t("home.nextPage")}
         >
           <ChevronRight className="h-4 w-4" />
         </button>
@@ -1437,7 +1450,7 @@ function PaginationBar({
           value={jumpValue}
           onChange={(e) => setJumpValue(e.target.value.replace(/[^\d]/g, ""))}
           placeholder={String(current)}
-          aria-label="Jump to page"
+          aria-label={t("home.jumpToPage")}
           className="h-9 w-14 rounded-lg border border-zinc-800 bg-zinc-900/80 px-2 text-center text-xs tabular-nums text-white placeholder-zinc-500 outline-none focus:border-indigo-500"
         />
         <span className="tabular-nums text-zinc-500">/ {total}</span>
@@ -1446,7 +1459,7 @@ function PaginationBar({
           disabled={!jumpValue.trim()}
           className="h-9 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-white disabled:opacity-35"
         >
-          Go
+          {t("common.go")}
         </button>
       </form>
     </div>

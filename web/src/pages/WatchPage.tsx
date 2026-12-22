@@ -15,8 +15,10 @@ import { api } from "@/api/client";
 import type { MetadataCandidate, User } from "@/api/types";
 import { GroupPickerModal } from "@/components/MediaActionDialogs";
 import { PrismPlayer } from "@/components/PrismPlayer";
+import { useI18n } from "@/i18n";
 
 export function WatchPage({ itemId }: { itemId: string }) {
+  const { t } = useI18n();
   const qc = useQueryClient();
   const user = qc.getQueryData<User>(["me"]);
   const [showIdentify, setShowIdentify] = useState(false);
@@ -76,13 +78,13 @@ export function WatchPage({ itemId }: { itemId: string }) {
   });
 
   if (query.isLoading) {
-    return <div className="py-16 text-center text-sm text-zinc-500">Loading...</div>;
+    return <div className="py-16 text-center text-sm text-zinc-500">{t("common.loading")}</div>;
   }
 
   if (query.isError || !query.data) {
     return (
       <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">
-        Media unavailable.
+        {t("watch.unavailable")}
       </div>
     );
   }
@@ -122,7 +124,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
           className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-white"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
-          Back
+          {t("common.back")}
         </Link>
 
         <div className="flex items-center gap-2">
@@ -136,7 +138,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
             }`}
           >
             <FolderPlus className="h-3.5 w-3.5" />
-            <span>Group</span>
+            <span>{t("dialog.group")}</span>
             {(itemGroupsQuery.data?.length ?? 0) > 0 && (
               <span className="rounded bg-indigo-500/25 px-1 text-[10px] font-semibold tabular-nums text-indigo-200">
                 {itemGroupsQuery.data?.length}
@@ -162,7 +164,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
                 }`}
               >
                 <Pencil className="h-3.5 w-3.5" />
-                Rename
+                {t("menu.rename")}
               </button>
               <button
                 type="button"
@@ -178,7 +180,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
                 }`}
               >
                 <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-                Identify
+                {t("menu.identify")}
               </button>
               {summary.meta_status === "matched" && (
                 <button
@@ -186,7 +188,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
                   onClick={() => unmatchMut.mutate()}
                   disabled={unmatchMut.isPending}
                   className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 px-2.5 py-1 text-xs text-zinc-400 hover:text-white"
-                  title="Clear metadata"
+                  title={t("dialog.clearMetadata")}
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                 </button>
@@ -209,7 +211,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
               type="text"
               value={titleInput}
               onChange={(e) => setTitleInput(e.target.value)}
-              placeholder="Title"
+              placeholder={t("dialog.title")}
               className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-white outline-none focus:border-indigo-500"
             />
             <button
@@ -220,7 +222,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
                 setOrigTitleInput(a);
               }}
               className="flex h-9 items-center justify-center rounded-lg border border-zinc-800 px-2.5 text-zinc-400 hover:text-white"
-              title="Swap titles"
+              title={t("dialog.swapTitles")}
             >
               <ArrowLeftRight className="h-3.5 w-3.5" />
             </button>
@@ -228,7 +230,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
               type="text"
               value={origTitleInput}
               onChange={(e) => setOrigTitleInput(e.target.value)}
-              placeholder="Original title"
+              placeholder={t("dialog.originalTitle")}
               className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-white outline-none focus:border-indigo-500"
             />
           </div>
@@ -237,7 +239,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
               type="text"
               value={noteInput}
               onChange={(e) => setNoteInput(e.target.value)}
-              placeholder="Version note"
+              placeholder={t("dialog.versionNote")}
               className="min-w-[200px] flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-white outline-none focus:border-indigo-500"
             />
             <button
@@ -253,7 +255,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-400"
             >
               <Check className="h-3.5 w-3.5" />
-              Save
+              {t("common.save")}
             </button>
             <button
               type="button"
@@ -266,10 +268,10 @@ export function WatchPage({ itemId }: { itemId: string }) {
                 })
               }
               className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-white"
-              title="Reset custom title & version note"
+              title={t("dialog.resetAutoName")}
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              Reset
+              {t("common.reset")}
             </button>
           </div>
         </div>
@@ -285,7 +287,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
               onKeyDown={(e) => {
                 if (e.key === "Enter") void runManualSearch();
               }}
-              placeholder="Title..."
+              placeholder={t("dialog.titlePlaceholder")}
               className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-white outline-none focus:border-indigo-500"
             />
             <select
@@ -303,7 +305,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-indigo-400"
             >
               <Search className="h-3.5 w-3.5" />
-              Search
+              {t("common.search")}
             </button>
           </div>
 
@@ -337,7 +339,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
                     className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-indigo-500/20 px-2.5 py-1 text-xs font-medium text-indigo-300 hover:bg-indigo-500/35"
                   >
                     <Check className="h-3.5 w-3.5" />
-                    Apply
+                    {t("common.apply")}
                   </button>
                 </div>
               ))}

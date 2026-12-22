@@ -8,7 +8,6 @@ import {
   AudioLines,
   Bookmark,
   Check,
-  ChevronDown,
   Lock,
   Maximize,
   Minimize,
@@ -49,6 +48,7 @@ import {
   type DrawerTab,
   type LandscapeRotation,
 } from "@/stores/playerStore";
+import { useI18n, type TranslationKey } from "@/i18n";
 import {
   getLocalProgress,
   resolveResumeSeconds,
@@ -181,6 +181,7 @@ async function exitContainerFullscreen(): Promise<void> {
  * - Client-side ASS (jassub WASM), Blu-ray PGS (Canvas RLE), SRT/VTT + Dual Subtitles + Delay Offset + Styling
  */
 export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
+  const { t } = useI18n();
   const qc = useQueryClient();
   const navigate = useNavigate();
   const fullscreenRootRef = useRef<HTMLDivElement | null>(null);
@@ -229,7 +230,6 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
   const [localSubs, setLocalSubs] = useState<SubtitleTrack[]>(detail.subtitles);
   const [uploadingSub, setUploadingSub] = useState(false);
   const [subDrawerTab, setSubDrawerTab] = useState<"tracks" | "settings">("tracks");
-  const [showSecondaryList, setShowSecondaryList] = useState(false);
   const [offsetDraft, setOffsetDraft] = useState("0.0");
 
   const {
@@ -780,7 +780,23 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
             });
 
             hls.on(HlsCtor.Events.ERROR, (_ev, data) => {
-              if (reqId !== playbackReqIdRef.current || !data.fatal) return;
+              if (reqId !== playbackReqIdRef.current) return;
+
+              // Rolling cache pruned an older segment (HTTP 410 Gone) when user sought far backwards:
+              // seamlessly open a fresh seek session at the current target timestamp without downgrading!
+              if (data.response?.code === 410) {
+                const targetSec = Math.max(0, resp.start_offset_secs + (video.currentTime || 0));
+                void startPlayback({
+                  startSec: targetSec,
+                  quality: qId,
+                  audioIdx,
+                  autoplay: Boolean(opts.autoplay || !video.paused),
+                  forceTranscode: opts.forceTranscode,
+                });
+                return;
+              }
+
+              if (!data.fatal) return;
 
               if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR && netRetries < 2) {
                 netRetries += 1;
@@ -1195,8 +1211,8 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       return;
     }
 
-    const t = e.touches[0];
-    const pt = toLocalPoint(t.clientX, t.clientY, rect, effectiveRotation);
+    const touch = e.touches[0];
+    const pt = toLocalPoint(touch.clientX, touch.clientY, rect, effectiveRotation);
     const prevRate = videoRef.current?.playbackRate ?? playbackRate;
 
     const longPressTimer = window.setTimeout(() => {
@@ -1234,8 +1250,8 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     const rect = stageRef.current?.getBoundingClientRect();
     if (!ts || !rect || locked || e.touches.length !== 1) return;
 
-    const t = e.touches[0];
-    const pt = toLocalPoint(t.clientX, t.clientY, rect, effectiveRotation);
+    const touch = e.touches[0];
+    const pt = toLocalPoint(touch.clientX, touch.clientY, rect, effectiveRotation);
     const dx = pt.x - ts.x;
     const dy = pt.y - ts.y;
 
@@ -1273,7 +1289,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     } else if (ts.mode === "brightness") {
       const next = Math.max(0.2, Math.min(1, ts.initVal - dy / (pt.height * 0.75)));
       setBrightness(next);
-      setGestureHud({ label: `亮度 ${Math.round(next * 100)}%` });
+      setGestureHud({ label: t("player.brightnessHud", { pct: Math.round(next * 100) }) });
     } else if (ts.mode === "volume") {
       const next = Math.max(0, Math.min(1, ts.initVal - dy / (pt.height * 0.75)));
       setVolume(next);
@@ -1282,7 +1298,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
         videoRef.current.muted = next === 0;
         setMuted(next === 0);
       }
-      setGestureHud({ label: `音量 ${Math.round(next * 100)}%` });
+      setGestureHud({ label: t("player.volumeHud", { pct: Math.round(next * 100) }) });
     }
   };
 
@@ -1428,14 +1444,16 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
 
   const qualityBadge =
     qualityId === "auto"
-      ? "原画"
-      : qualityId.startsWith("1080p")
-        ? "1080P"
-        : qualityId.startsWith("720p")
-          ? "720P"
-          : qualityId.startsWith("480p")
-            ? "480P"
-            : "画质";
+      ? t("player.original")
+      : qualityId.startsWith("4k")
+        ? "4K"
+        : qualityId.startsWith("1080p")
+          ? "1080P"
+          : qualityId.startsWith("720p")
+            ? "720P"
+            : qualityId.startsWith("480p")
+              ? "480P"
+              : t("player.quality");
 
   const playMethodBadge =
     plan?.play_method === "direct_play"
@@ -1547,13 +1565,13 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
 
   const drawerTitle =
     activeDrawer === "subtitles"
-      ? "字幕"
+      ? t("player.subtitles")
       : activeDrawer === "audio"
-        ? "音轨"
+        ? t("player.audio")
         : activeDrawer === "quality"
-          ? "画质"
+          ? t("player.quality")
           : activeDrawer === "chapters"
-            ? "章节"
+            ? t("player.chapters")
             : "";
 
   const drawerContent = activeDrawer && (
@@ -1565,6 +1583,8 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
         <div className="divide-y divide-white/8 overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]">
           {QUALITY_PRESETS.map((q) => {
             const active = qualityId === q.id;
+            const displayLabel = q.id === "auto" ? t("player.original") : q.label;
+            const displaySublabel = q.id === "auto" ? t("player.uncapped") : q.sublabel;
             return (
               <button
                 key={q.id}
@@ -1584,7 +1604,14 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                     : "text-zinc-200 hover:bg-white/[0.06]"
                 }`}
               >
-                <span className="truncate">{q.label}</span>
+                <span className="flex min-w-0 items-baseline gap-2 truncate">
+                  <span className="truncate">{displayLabel}</span>
+                  {displaySublabel && (
+                    <span className="text-[10px] font-normal text-zinc-400">
+                      {displaySublabel}
+                    </span>
+                  )}
+                </span>
                 <span className="flex h-4 w-4 shrink-0 items-center justify-center">
                   {active && <Check className="h-3.5 w-3.5 text-indigo-300" />}
                 </span>
@@ -1620,7 +1647,9 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                 }`}
               >
                 <span className="min-w-0 flex-1 truncate">
-                  {a.title || formatLanguageName(a.language) || `音轨 #${a.index}`}
+                  {a.title ||
+                    formatLanguageName(a.language) ||
+                    t("player.audioTrackFallback", { index: a.index })}
                 </span>
                 <div className="flex shrink-0 items-center gap-2">
                   <span className="text-[11px] uppercase text-zinc-400">
@@ -1650,7 +1679,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
               className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs text-zinc-200 transition hover:bg-white/[0.06]"
             >
               <span className="min-w-0 flex-1 truncate">
-                {ch.title || `章节 ${ch.index + 1}`}
+                {ch.title || t("player.chapterFallback", { index: ch.index + 1 })}
               </span>
               <span className="shrink-0 tabular-nums text-[11px] text-zinc-400">
                 {formatDuration(ch.start_ms)}
@@ -1673,7 +1702,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                   : "text-zinc-400 hover:text-zinc-200"
               }`}
             >
-              轨道
+              {t("player.tabTracks")}
             </button>
             <button
               type="button"
@@ -1684,146 +1713,146 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                   : "text-zinc-400 hover:text-zinc-200"
               }`}
             >
-              同步与样式
+              {t("player.tabSyncStyle")}
             </button>
           </div>
 
           {subDrawerTab === "tracks" && (
             <div className="space-y-3">
-              {/* Primary Subtitle Vertical List */}
-              <div className="divide-y divide-white/8 overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]">
-                <button
-                  type="button"
-                  onClick={() => {
-                    userTouchedSubRef.current = true;
-                    setPrimarySubId(null);
-                  }}
-                  className={`flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition ${
-                    primarySubId === null
-                      ? "bg-indigo-500/20 font-medium text-white"
-                      : "text-zinc-300 hover:bg-white/[0.06]"
-                  }`}
-                >
-                  <span className="truncate">关闭字幕</span>
-                  <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-                    {primarySubId === null && <Check className="h-3.5 w-3.5 text-indigo-300" />}
+              {/* Primary Subtitle Scrollable Vertical List */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-[11px] font-medium text-zinc-400">
+                    {t("player.primarySub")}
                   </span>
-                </button>
-                {localSubs.map((s) => {
-                  const active = primarySubId === s.id;
-                  const meta = getSubTrackDisplay(s);
-                  const subtitleMeta = [meta.sourceBadge, meta.codec].filter(Boolean).join(" · ");
-                  return (
-                    <button
-                      key={s.id}
-                      type="button"
-                      title={meta.title}
-                      onClick={() => {
-                        userTouchedSubRef.current = true;
-                        setPrimarySubId(s.id);
-                      }}
-                      className={`flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition ${
-                        active
-                          ? "bg-indigo-500/20 font-medium text-white"
-                          : "text-zinc-200 hover:bg-white/[0.06]"
-                      }`}
-                    >
-                      <span className="min-w-0 flex-1 truncate">{meta.title}</span>
-                      <div className="flex shrink-0 items-center gap-2">
-                        <span className="text-[11px] text-zinc-400">{subtitleMeta}</span>
-                        <span className="flex h-4 w-4 items-center justify-center">
-                          {active && <Check className="h-3.5 w-3.5 text-indigo-300" />}
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Secondary Dual Subtitle Collapsible List */}
-              {secondaryEligibleSubs.length > 0 && (
-                <div className="overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]">
+                  {localSubs.length > 0 && (
+                    <span className="tabular-nums text-[10px] text-zinc-500">
+                      {t("player.trackCount", { count: localSubs.length })}
+                    </span>
+                  )}
+                </div>
+                <div
+                  className={`divide-y divide-white/8 overflow-y-auto overscroll-contain rounded-xl border border-white/10 bg-white/[0.04] ${
+                    secondaryEligibleSubs.length > 0 ? "max-h-[196px]" : "max-h-[300px]"
+                  }`}
+                  style={{ WebkitOverflowScrolling: "touch" }}
+                >
                   <button
                     type="button"
-                    onClick={() => setShowSecondaryList((v) => !v)}
-                    className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs text-zinc-200 hover:bg-white/[0.05]"
+                    onClick={() => {
+                      userTouchedSubRef.current = true;
+                      setPrimarySubId(null);
+                    }}
+                    className={`flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition ${
+                      primarySubId === null
+                        ? "bg-indigo-500/20 font-medium text-white"
+                        : "text-zinc-300 hover:bg-white/[0.06]"
+                    }`}
                   >
-                    <span className="text-zinc-300">双语副字幕</span>
-                    <span className="flex min-w-0 items-center gap-1.5 text-[11px] text-zinc-400">
-                      <span className="max-w-[140px] truncate">
-                        {(() => {
-                          if (!secondarySubId) return "关闭";
-                          const found =
-                            secondaryEligibleSubs.find((s) => s.id === secondarySubId) ??
-                            localSubs.find((s) => s.id === secondarySubId);
-                          return found ? getSubTrackDisplay(found).title : "关闭";
-                        })()}
-                      </span>
-                      <ChevronDown
-                        className={`h-3.5 w-3.5 shrink-0 transition-transform ${
-                          showSecondaryList ? "rotate-180" : ""
-                        }`}
-                      />
+                    <span className="truncate">{t("player.subOff")}</span>
+                    <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                      {primarySubId === null && <Check className="h-3.5 w-3.5 text-indigo-300" />}
                     </span>
                   </button>
-                  {showSecondaryList && (
-                    <div className="divide-y divide-white/8 border-t border-white/10">
+                  {localSubs.map((s) => {
+                    const active = primarySubId === s.id;
+                    const meta = getSubTrackDisplay(s, t);
+                    const subtitleMeta = [meta.sourceBadge, meta.codec].filter(Boolean).join(" · ");
+                    return (
                       <button
+                        key={s.id}
                         type="button"
+                        title={meta.title}
                         onClick={() => {
-                          setSecondarySubId(null);
-                          setShowSecondaryList(false);
+                          userTouchedSubRef.current = true;
+                          setPrimarySubId(s.id);
                         }}
-                        className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition ${
-                          secondarySubId === null
+                        className={`flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition ${
+                          active
                             ? "bg-indigo-500/20 font-medium text-white"
-                            : "text-zinc-300 hover:bg-white/[0.06]"
+                            : "text-zinc-200 hover:bg-white/[0.06]"
                         }`}
                       >
-                        <span>关闭</span>
-                        <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-                          {secondarySubId === null && (
-                            <Check className="h-3.5 w-3.5 text-indigo-300" />
-                          )}
-                        </span>
+                        <span className="min-w-0 flex-1 truncate">{meta.title}</span>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="text-[11px] text-zinc-400">{subtitleMeta}</span>
+                          <span className="flex h-4 w-4 items-center justify-center">
+                            {active && <Check className="h-3.5 w-3.5 text-indigo-300" />}
+                          </span>
+                        </div>
                       </button>
-                      {secondaryEligibleSubs.map((s) => {
-                        const active = secondarySubId === s.id;
-                        const meta = getSubTrackDisplay(s);
-                        return (
-                          <button
-                            key={s.id}
-                            type="button"
-                            title={meta.title}
-                            onClick={() => {
-                              setSecondarySubId(s.id);
-                              setShowSecondaryList(false);
-                            }}
-                            className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition ${
-                              active
-                                ? "bg-indigo-500/20 font-medium text-white"
-                                : "text-zinc-200 hover:bg-white/[0.06]"
-                            }`}
-                          >
-                            <span className="min-w-0 flex-1 truncate">{meta.title}</span>
-                            <div className="flex shrink-0 items-center gap-2">
-                              <span className="text-[11px] text-zinc-400">{meta.codec}</span>
-                              <span className="flex h-4 w-4 items-center justify-center">
-                                {active && <Check className="h-3.5 w-3.5 text-indigo-300" />}
-                              </span>
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Secondary Subtitle Scrollable Vertical List (same UI as Primary) */}
+              {secondaryEligibleSubs.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between px-1">
+                    <span className="text-[11px] font-medium text-zinc-400">
+                      {t("player.secondarySub")}
+                    </span>
+                    <span className="tabular-nums text-[10px] text-zinc-500">
+                      {t("player.trackCount", { count: secondaryEligibleSubs.length })}
+                    </span>
+                  </div>
+                  <div
+                    className="max-h-[196px] divide-y divide-white/8 overflow-y-auto overscroll-contain rounded-xl border border-white/10 bg-white/[0.04]"
+                    style={{ WebkitOverflowScrolling: "touch" }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setSecondarySubId(null)}
+                      className={`flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition ${
+                        secondarySubId === null
+                          ? "bg-indigo-500/20 font-medium text-white"
+                          : "text-zinc-300 hover:bg-white/[0.06]"
+                      }`}
+                    >
+                      <span className="truncate">{t("player.secondarySubOff")}</span>
+                      <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                        {secondarySubId === null && (
+                          <Check className="h-3.5 w-3.5 text-indigo-300" />
+                        )}
+                      </span>
+                    </button>
+                    {secondaryEligibleSubs.map((s) => {
+                      const active = secondarySubId === s.id;
+                      const meta = getSubTrackDisplay(s, t);
+                      const subtitleMeta = [meta.sourceBadge, meta.codec]
+                        .filter(Boolean)
+                        .join(" · ");
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          title={meta.title}
+                          onClick={() => setSecondarySubId(s.id)}
+                          className={`flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition ${
+                            active
+                              ? "bg-indigo-500/20 font-medium text-white"
+                              : "text-zinc-200 hover:bg-white/[0.06]"
+                          }`}
+                        >
+                          <span className="min-w-0 flex-1 truncate">{meta.title}</span>
+                          <div className="flex shrink-0 items-center gap-2">
+                            <span className="text-[11px] text-zinc-400">{subtitleMeta}</span>
+                            <span className="flex h-4 w-4 items-center justify-center">
+                              {active && <Check className="h-3.5 w-3.5 text-indigo-300" />}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
 
               {/* Upload Subtitle */}
               <label className="flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-dashed border-white/18 bg-white/[0.03] py-2.5 text-xs text-zinc-300 transition hover:border-indigo-400/70 hover:bg-white/[0.06] hover:text-white">
                 <Upload className="h-3.5 w-3.5" />
-                {uploadingSub ? "上传中..." : "上传本地字幕"}
+                {uploadingSub ? t("player.uploadingSub") : t("player.uploadSub")}
                 <input
                   type="file"
                   accept=".ass,.ssa,.srt,.vtt,.sub,.sup"
@@ -1854,7 +1883,9 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
               {/* Timing Offset Card: Direct numeric input + fine/coarse nudge buttons */}
               <div className="space-y-2.5 rounded-xl border border-white/10 bg-white/[0.04] p-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-zinc-200">时间偏移</span>
+                  <span className="text-xs font-medium text-zinc-200">
+                    {t("player.timeOffset")}
+                  </span>
                   <button
                     type="button"
                     disabled={subtitleOffsetMs === 0}
@@ -1865,7 +1896,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                         : "cursor-default text-zinc-600"
                     }`}
                   >
-                    重置
+                    {t("common.reset")}
                   </button>
                 </div>
 
@@ -1875,7 +1906,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                     type="button"
                     onClick={() => setSubtitleOffsetMs(subtitleOffsetMs - 100)}
                     className="flex h-9 w-10 shrink-0 items-center justify-center rounded-lg bg-white/10 text-zinc-100 active:bg-white/25 hover:bg-white/15"
-                    title="提前 0.1 秒"
+                    title={t("player.earlierHint")}
                   >
                     <Minus className="h-3.5 w-3.5" />
                   </button>
@@ -1883,7 +1914,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                     <input
                       type="text"
                       inputMode="decimal"
-                      aria-label="字幕时间偏移（秒）"
+                      aria-label={t("player.offsetAria")}
                       value={offsetDraft}
                       onChange={(e) => setOffsetDraft(e.target.value)}
                       onBlur={(e) => commitOffsetDraft(e.target.value)}
@@ -1901,13 +1932,15 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                       }}
                       className="w-full bg-transparent text-center font-mono text-xs font-medium tabular-nums text-white outline-none"
                     />
-                    <span className="shrink-0 pl-1 font-mono text-[11px] text-zinc-400">秒</span>
+                    <span className="shrink-0 pl-1 font-mono text-[11px] text-zinc-400">
+                      {t("player.secUnit")}
+                    </span>
                   </div>
                   <button
                     type="button"
                     onClick={() => setSubtitleOffsetMs(subtitleOffsetMs + 100)}
                     className="flex h-9 w-10 shrink-0 items-center justify-center rounded-lg bg-white/10 text-zinc-100 active:bg-white/25 hover:bg-white/15"
-                    title="延后 0.1 秒"
+                    title={t("player.laterHint")}
                   >
                     <Plus className="h-3.5 w-3.5" />
                   </button>
@@ -1931,17 +1964,15 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
               {/* Appearance Card: Unified right-aligned 128px control column */}
               <div className="divide-y divide-white/8 rounded-xl border border-white/10 bg-white/[0.04] px-3">
                 <StepperRow
-                  label="字号"
+                  label={t("player.fontSize")}
                   value={`${subtitleStyle.fontSizePx}px`}
                   onDec={() =>
-                    saveStylePrefs({ fontSizePx: Math.max(14, subtitleStyle.fontSizePx - 2) })
+                    saveStylePrefs({ fontSizePx: Math.max(1, subtitleStyle.fontSizePx - 2) })
                   }
-                  onInc={() =>
-                    saveStylePrefs({ fontSizePx: Math.min(40, subtitleStyle.fontSizePx + 2) })
-                  }
+                  onInc={() => saveStylePrefs({ fontSizePx: subtitleStyle.fontSizePx + 2 })}
                 />
                 <div className="flex h-11 items-center justify-between gap-2">
-                  <span className="text-xs text-zinc-300">黑色描边</span>
+                  <span className="text-xs text-zinc-300">{t("player.outline")}</span>
                   <div className="grid h-8 w-[128px] grid-cols-2 rounded-lg bg-white/10 p-0.5">
                     <button
                       type="button"
@@ -1952,7 +1983,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                           : "text-zinc-400 hover:text-zinc-200"
                       }`}
                     >
-                      关闭
+                      {t("common.off")}
                     </button>
                     <button
                       type="button"
@@ -1963,15 +1994,15 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                           : "text-zinc-400 hover:text-zinc-200"
                       }`}
                     >
-                      开启
+                      {t("common.on")}
                     </button>
                   </div>
                 </div>
                 <StepperRow
-                  label="背景框"
+                  label={t("player.bgBox")}
                   value={
                     subtitleStyle.bgOpacity <= 0.01
-                      ? "无"
+                      ? t("common.none")
                       : `${Math.round(subtitleStyle.bgOpacity * 100)}%`
                   }
                   onDec={() =>
@@ -1992,7 +2023,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                   }
                 />
                 <StepperRow
-                  label="底部距离"
+                  label={t("player.bottomMargin")}
                   value={`${subtitleStyle.bottomMarginPx}px`}
                   onDec={() =>
                     saveStylePrefs({
@@ -2012,7 +2043,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                 <StepperRow
                   label={
                     <span className="inline-flex items-center gap-1.5">
-                      <Sun className="h-3.5 w-3.5 text-zinc-400" /> 画面亮度
+                      <Sun className="h-3.5 w-3.5 text-zinc-400" /> {t("player.brightness")}
                     </span>
                   }
                   value={`${Math.round(brightness * 100)}%`}
@@ -2226,7 +2257,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
           >
             <div className="flex items-center gap-1.5 rounded-full border border-white/20 bg-zinc-900/92 px-3.5 py-1 text-xs font-semibold tabular-nums text-white shadow-xl shadow-black/75">
               <span className="text-indigo-300">2.0x</span>
-              <span className="font-normal text-zinc-300">倍速播放中</span>
+              <span className="font-normal text-zinc-300">{t("player.speedPlaying")}</span>
             </div>
           </div>
 
@@ -2252,33 +2283,51 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
               className="pointer-events-auto absolute left-4 top-16 z-30 w-68 max-w-[85%] rounded-xl border border-white/20 bg-zinc-900/94 p-3 text-[11px] text-zinc-200 shadow-2xl shadow-black/80 backdrop-blur-md"
             >
               <div className="mb-1.5 flex items-center justify-between font-semibold text-white">
-                <span>Stats for Nerds</span>
+                <span>{t("player.stats.title")}</span>
                 <button type="button" onClick={() => setShowStats(false)}>
                   <X className="h-3.5 w-3.5 text-zinc-400 hover:text-white" />
                 </button>
               </div>
               <dl className="grid grid-cols-2 gap-y-1 text-zinc-300">
-                <dt className="text-zinc-500">Play Method</dt>
+                <dt className="text-zinc-500">{t("player.stats.playMethod")}</dt>
                 <dd className="font-medium text-indigo-300">{playMethodBadge}</dd>
-                <dt className="text-zinc-500">Video</dt>
+                <dt className="text-zinc-500">{t("player.stats.video")}</dt>
                 <dd>
                   {plan.decision.target_video_codec.toUpperCase()}{" "}
                   {plan.decision.video_copy
                     ? "(Copy)"
                     : `(${plan.decision.hw_backend.toUpperCase()})`}
                 </dd>
-                <dt className="text-zinc-500">Audio</dt>
+                <dt className="text-zinc-500">{t("player.stats.audio")}</dt>
                 <dd>
                   {plan.decision.target_audio_codec.toUpperCase()}{" "}
                   {plan.decision.audio_copy ? "(Copy)" : "(Transcode)"}
                 </dd>
-                <dt className="text-zinc-500">HDR Tonemap</dt>
-                <dd>{plan.decision.hdr_tonemap ? "Active" : item.hdr_format || "SDR"}</dd>
-                <dt className="text-zinc-500">Resolution</dt>
-                <dd>
-                  {item.width}×{item.height}
+                <dt className="text-zinc-500">{t("player.stats.hdrTonemap")}</dt>
+                <dd>{plan.decision.hdr_tonemap ? "Mobius (BT.709)" : item.hdr_format || "SDR"}</dd>
+                <dt className="text-zinc-500">{t("player.stats.resolution")}</dt>
+                <dd className="tabular-nums">
+                  {videoRef.current && videoRef.current.videoWidth > 0
+                    ? `${videoRef.current.videoWidth}×${videoRef.current.videoHeight}`
+                    : `${item.width ?? "?"}×${item.height ?? "?"}`}
+                  {videoRef.current &&
+                    videoRef.current.videoWidth > 0 &&
+                    item.height &&
+                    videoRef.current.videoHeight !== item.height && (
+                      <span className="text-zinc-500"> (src {item.width}×{item.height})</span>
+                    )}
                 </dd>
-                <dt className="text-zinc-500">Sub Offset</dt>
+                <dt className="text-zinc-500">{t("player.stats.bitrate")}</dt>
+                <dd className="tabular-nums">
+                  {plan.decision.video_copy
+                    ? detail.bitrate
+                      ? `${(detail.bitrate / 1_000_000).toFixed(1)} Mbps (orig)`
+                      : t("player.original")
+                    : plan.decision.target_bitrate_bps
+                      ? `CRF · ≤${(plan.decision.target_bitrate_bps / 1_000_000).toFixed(0)} Mbps`
+                      : "CRF 16 · Uncapped"}
+                </dd>
+                <dt className="text-zinc-500">{t("player.stats.subOffset")}</dt>
                 <dd className="tabular-nums">{subtitleOffsetMs} ms</dd>
               </dl>
               {plan.decision.reasons.length > 0 && (
@@ -2310,7 +2359,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                 className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-500/20 px-2.5 py-1 text-xs font-medium text-amber-100 hover:bg-amber-500/35"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
-                转码重试
+                {t("player.retryTranscode")}
               </button>
             </div>
           )}
@@ -2416,7 +2465,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                         setLocked(true);
                       }}
                       className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-200 hover:bg-white/15"
-                      title="锁定屏幕"
+                      title={t("player.lockScreen")}
                     >
                       <Lock className="h-4 w-4" />
                     </button>
@@ -2581,8 +2630,8 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                       className={`flex h-8 items-center justify-center rounded-lg px-2 text-xs font-medium tabular-nums transition hover:bg-white/15 ${
                         playbackRate !== 1 ? "text-indigo-300" : "text-zinc-200 hover:text-white"
                       }`}
-                      title="倍速"
-                      aria-label="倍速"
+                      title={t("player.speed")}
+                      aria-label={t("player.speed")}
                     >
                       {playbackRate}x
                     </button>
@@ -2600,8 +2649,8 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                             ? "bg-white/15 text-indigo-300"
                             : "text-zinc-200 hover:text-white"
                         }`}
-                        title="章节"
-                        aria-label="章节"
+                        title={t("player.chapters")}
+                        aria-label={t("player.chapters")}
                       >
                         <Bookmark className="h-[18px] w-[18px]" />
                       </button>
@@ -2621,8 +2670,8 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                             ? "text-indigo-300"
                             : "text-zinc-200 hover:text-white"
                       }`}
-                      title="画质"
-                      aria-label="画质"
+                      title={t("player.quality")}
+                      aria-label={t("player.quality")}
                     >
                       {qualityBadge}
                     </button>
@@ -2640,8 +2689,8 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                             ? "bg-white/15 text-indigo-300"
                             : "text-zinc-200 hover:text-white"
                         }`}
-                        title="音轨"
-                        aria-label="音轨"
+                        title={t("player.audio")}
+                        aria-label={t("player.audio")}
                       >
                         <AudioLines className="h-[18px] w-[18px]" />
                       </button>
@@ -2661,8 +2710,8 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                             ? "text-indigo-300"
                             : "text-zinc-200 hover:text-white"
                       }`}
-                      title="字幕"
-                      aria-label="字幕"
+                      title={t("player.subtitles")}
+                      aria-label={t("player.subtitles")}
                     >
                       <Subtitles className="h-[18px] w-[18px]" />
                     </button>
@@ -2678,8 +2727,8 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                         setMuted(v.muted);
                       }}
                       className="hidden h-8 w-8 items-center justify-center rounded-lg text-zinc-200 transition hover:bg-white/15 hover:text-white sm:flex"
-                      title="静音"
-                      aria-label="静音"
+                      title={t("player.mute")}
+                      aria-label={t("player.mute")}
                     >
                       {muted || volume === 0 ? (
                         <VolumeX className="h-[18px] w-[18px]" />
@@ -2696,8 +2745,12 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                         void toggleFullscreen();
                       }}
                       className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-200 transition hover:bg-white/15 hover:text-white"
-                      aria-label={viewportFullscreen ? "退出全屏" : "全屏"}
-                      title={viewportFullscreen ? "退出全屏" : "全屏"}
+                      aria-label={
+                        viewportFullscreen ? t("player.exitFullscreen") : t("player.fullscreen")
+                      }
+                      title={
+                        viewportFullscreen ? t("player.exitFullscreen") : t("player.fullscreen")
+                      }
                     >
                       {viewportFullscreen ? (
                         <Minimize className="h-[18px] w-[18px]" />
@@ -2860,16 +2913,27 @@ function TrickplayPreview({
   );
 }
 
-function getSubTrackDisplay(s: SubtitleTrack): {
+function getSubTrackDisplay(
+  s: SubtitleTrack,
+  t: (key: TranslationKey, vars?: Record<string, string | number>) => string
+): {
   title: string;
   codec: string;
   sourceBadge: string | null;
 } {
   const codec = s.codec.toUpperCase();
   const sourceBadge =
-    s.source === "external" ? "外挂" : s.source === "uploaded" ? "上传" : null;
+    s.source === "external"
+      ? t("player.subExternalBadge")
+      : s.source === "uploaded"
+        ? t("player.subUploadedBadge")
+        : null;
   const fallbackName =
-    s.source === "external" ? "外挂字幕" : s.source === "uploaded" ? "已上传字幕" : "内封字幕";
+    s.source === "external"
+      ? t("player.subExternalFallback")
+      : s.source === "uploaded"
+        ? t("player.subUploadedFallback")
+        : t("player.subEmbeddedFallback");
   const langLabel = formatLanguageName(s.language);
   const title = s.title || langLabel || fallbackName;
   return { title, codec, sourceBadge };

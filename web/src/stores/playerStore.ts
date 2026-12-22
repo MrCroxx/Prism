@@ -7,15 +7,19 @@ export type LandscapeRotation = 0 | 90 | -90;
 export interface QualityPreset {
   id: string;
   label: string;
+  sublabel?: string;
   maxHeight: number | null;
   maxBitrateBps: number | null;
 }
 
 export const QUALITY_PRESETS: QualityPreset[] = [
-  { id: "auto", label: "原画", maxHeight: null, maxBitrateBps: null },
+  { id: "auto", label: "Original", sublabel: "Uncapped", maxHeight: null, maxBitrateBps: null },
+  { id: "4k-60m", label: "4K · 60M", maxHeight: 2160, maxBitrateBps: 60_000_000 },
+  { id: "4k-35m", label: "4K · 35M", maxHeight: 2160, maxBitrateBps: 35_000_000 },
+  { id: "1080p-20m", label: "1080P · 20M", maxHeight: 1080, maxBitrateBps: 20_000_000 },
   { id: "1080p-12m", label: "1080P · 12M", maxHeight: 1080, maxBitrateBps: 12_000_000 },
   { id: "1080p-6m", label: "1080P · 6M", maxHeight: 1080, maxBitrateBps: 6_000_000 },
-  { id: "720p-3m", label: "720P · 3M", maxHeight: 720, maxBitrateBps: 3_000_000 },
+  { id: "720p-4m", label: "720P · 4M", maxHeight: 720, maxBitrateBps: 4_000_000 },
   { id: "480p-1.5m", label: "480P · 1.5M", maxHeight: 480, maxBitrateBps: 1_500_000 },
 ];
 

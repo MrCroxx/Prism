@@ -19,10 +19,12 @@ import type {
   UserRole,
 } from "@/api/types";
 import { JobRow } from "@/components/JobRow";
+import { useI18n } from "@/i18n";
 
 type SettingsTab = "libraries" | "queue" | "users" | "system";
 
 export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
+  const { t } = useI18n();
   const qc = useQueryClient();
   const [tab, setTab] = useState<SettingsTab>(initialTab ?? "libraries");
 
@@ -73,7 +75,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
       await qc.invalidateQueries({ queryKey: ["libraries"] });
       await qc.invalidateQueries({ queryKey: ["jobs"] });
     },
-    onError: (e) => setLibError(e instanceof ApiError ? e.message : "Failed to add library"),
+    onError: (e) => setLibError(e instanceof ApiError ? e.message : t("admin.addLibraryFailed")),
   });
 
   const deleteLibMut = useMutation({
@@ -110,7 +112,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
       setUserError(null);
       await qc.invalidateQueries({ queryKey: ["admin-users"] });
     },
-    onError: (e) => setUserError(e instanceof ApiError ? e.message : "Failed to create user"),
+    onError: (e) => setUserError(e instanceof ApiError ? e.message : t("admin.createUserFailed")),
   });
 
   const toggleUserLibMut = useMutation({
@@ -162,32 +164,32 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
     <div className="mx-auto max-w-4xl space-y-6">
       {/* Clean Tab Header */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-800/80 pb-3">
-        <h1 className="text-lg font-semibold text-white">Settings</h1>
+        <h1 className="text-lg font-semibold text-white">{t("admin.settings")}</h1>
         <nav className="inline-flex rounded-xl border border-zinc-800 bg-zinc-900/70 p-1 text-xs">
           {(
             [
-              { id: "libraries", label: "Libraries" },
+              { id: "libraries", label: t("admin.tab.libraries") },
               {
                 id: "queue",
-                label: "Queue",
+                label: t("admin.tab.queue"),
                 badge: activeJobCount + pendingEntries.length,
               },
-              { id: "users", label: "Users" },
-              { id: "system", label: "System" },
+              { id: "users", label: t("admin.tab.users") },
+              { id: "system", label: t("admin.tab.system") },
             ] as const
-          ).map((t) => (
+          ).map((tabItem) => (
             <button
-              key={t.id}
+              key={tabItem.id}
               type="button"
-              onClick={() => setTab(t.id)}
+              onClick={() => setTab(tabItem.id)}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-medium transition ${
-                tab === t.id ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
+                tab === tabItem.id ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
               }`}
             >
-              {t.label}
-              {"badge" in t && t.badge > 0 && (
+              {tabItem.label}
+              {"badge" in tabItem && tabItem.badge > 0 && (
                 <span className="rounded-full bg-indigo-500/25 px-1.5 py-0.2 text-[10px] tabular-nums text-indigo-300">
-                  {t.badge}
+                  {tabItem.badge}
                 </span>
               )}
             </button>
@@ -208,7 +210,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
             <input
               type="text"
               required
-              placeholder="Name"
+              placeholder={t("dialog.name")}
               value={libName}
               onChange={(e) => setLibName(e.target.value)}
               className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-sm text-white outline-none focus:border-indigo-500 sm:col-span-3"
@@ -226,10 +228,10 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
               onChange={(e) => setLibKind(e.target.value as LibraryKind)}
               className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-sm text-white sm:col-span-2"
             >
-              <option value="mixed">Mixed</option>
-              <option value="movie">Movies</option>
-              <option value="tv">TV</option>
-              <option value="anime">Anime</option>
+              <option value="mixed">{t("admin.kind.mixed")}</option>
+              <option value="movie">{t("admin.kind.movie")}</option>
+              <option value="tv">{t("admin.kind.tv")}</option>
+              <option value="anime">{t("admin.kind.anime")}</option>
             </select>
             <button
               type="submit"
@@ -237,7 +239,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
               className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-500 px-3 py-2 text-sm font-medium text-white hover:bg-indigo-400 sm:col-span-2"
             >
               <FolderPlus className="h-4 w-4" />
-              Add
+              {t("common.add")}
             </button>
           </form>
 
@@ -245,7 +247,9 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
 
           <div className="divide-y divide-zinc-800/70 rounded-2xl border border-zinc-800/80 bg-zinc-900/40">
             {libraries.length === 0 ? (
-              <div className="py-10 text-center text-sm text-zinc-500">No libraries</div>
+              <div className="py-10 text-center text-sm text-zinc-500">
+                {t("admin.noLibraries")}
+              </div>
             ) : (
               libraries.map((lib) => (
                 <div key={lib.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
@@ -267,7 +271,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
                       className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:text-white"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />
-                      Scan
+                      {t("admin.scan")}
                     </button>
                     <button
                       type="button"
@@ -275,13 +279,13 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
                       className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:text-white"
                     >
                       <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-                      Scrape
+                      {t("admin.scrape")}
                     </button>
                     <button
                       type="button"
                       onClick={() => deleteLibMut.mutate(lib.id)}
                       className="rounded-lg p-1.5 text-zinc-500 hover:text-red-400"
-                      title="Delete"
+                      title={t("common.delete")}
                     >
                       <Trash2 className="h-4 w-4" />
                     </button>
@@ -297,7 +301,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
       {tab === "queue" && (
         <div className="space-y-6">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-zinc-200">Background Tasks</h2>
+            <h2 className="text-sm font-semibold text-zinc-200">{t("admin.backgroundTasks")}</h2>
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -305,7 +309,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
                 className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-700"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
-                Scan All
+                {t("admin.scanAll")}
               </button>
               <button
                 type="button"
@@ -313,14 +317,14 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
                 className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-700"
               >
                 <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-                Scrape All
+                {t("admin.scrapeAll")}
               </button>
             </div>
           </div>
 
           <div className="divide-y divide-zinc-800/70 rounded-2xl border border-zinc-800/80 bg-zinc-900/40">
             {jobs.length === 0 ? (
-              <div className="py-10 text-center text-sm text-zinc-500">Queue idle</div>
+              <div className="py-10 text-center text-sm text-zinc-500">{t("admin.queueIdle")}</div>
             ) : (
               jobs.map((job) => <JobRow key={job.id} job={job} />)
             )}
@@ -329,7 +333,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
           {pendingEntries.length > 0 && (
             <div className="space-y-3">
               <h2 className="text-sm font-semibold text-zinc-200">
-                Metadata Review ({pendingEntries.length})
+                {t("admin.metadataReview", { count: pendingEntries.length })}
               </h2>
               <div className="space-y-3">
                 {pendingEntries.map(({ item, candidates }) => (
@@ -347,7 +351,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
                         className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-800 px-2.5 py-1 text-xs text-zinc-400 hover:text-white"
                       >
                         <X className="h-3 w-3" />
-                        Skip
+                        {t("admin.skip")}
                       </button>
                     </div>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -379,7 +383,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
                             className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-indigo-500/20 px-2.5 py-1 text-indigo-300 hover:bg-indigo-500/35"
                           >
                             <Check className="h-3 w-3" />
-                            Apply
+                            {t("common.apply")}
                           </button>
                         </div>
                       ))}
@@ -406,7 +410,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
               <input
                 type="text"
                 required
-                placeholder="Username"
+                placeholder={t("auth.username")}
                 value={newUsername}
                 onChange={(e) => setNewUsername(e.target.value)}
                 className="rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
@@ -415,7 +419,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
                 type="password"
                 required
                 minLength={6}
-                placeholder="Password"
+                placeholder={t("auth.password")}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 className="rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
@@ -425,8 +429,8 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
                 onChange={(e) => setNewRole(e.target.value as UserRole)}
                 className="rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-white"
               >
-                <option value="user">User</option>
-                <option value="admin">Admin</option>
+                <option value="user">{t("admin.role.user")}</option>
+                <option value="admin">{t("admin.role.admin")}</option>
               </select>
               <button
                 type="submit"
@@ -434,7 +438,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-500 px-3 py-2 text-sm font-medium text-white hover:bg-indigo-400"
               >
                 <UserPlus className="h-4 w-4" />
-                Add User
+                {t("admin.addUser")}
               </button>
             </div>
 
@@ -509,7 +513,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
                     type="button"
                     onClick={() => deleteUserMut.mutate(u.id)}
                     className="rounded-lg p-1.5 text-zinc-500 hover:text-red-400"
-                    title="Delete"
+                    title={t("common.delete")}
                   >
                     <Trash2 className="h-4 w-4" />
                   </button>
@@ -531,7 +535,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
                   {hw.active_backend.toUpperCase()}
                 </span>
                 <span className="text-zinc-400">
-                  {hw.active_device || `${hw.cpu_threads} threads`}
+                  {hw.active_device || t("admin.threads", { count: hw.cpu_threads })}
                 </span>
                 <div className="flex gap-1.5">
                   {hw.backends.map((b) => (
@@ -557,7 +561,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
                 <RefreshCw
                   className={`h-3.5 w-3.5 ${reprobeHwMut.isPending ? "animate-spin" : ""}`}
                 />
-                Probe
+                {t("admin.probe")}
               </button>
             </div>
           )}
@@ -590,7 +594,9 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
               />
             </div>
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-zinc-400">Language</label>
+              <label className="mb-1.5 block text-xs font-medium text-zinc-400">
+                {t("admin.metadataLanguage")}
+              </label>
               <select
                 value={settingsForm.metadata_language}
                 onChange={(e) =>
@@ -605,7 +611,9 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
               </select>
             </div>
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-zinc-400">Hardware</label>
+              <label className="mb-1.5 block text-xs font-medium text-zinc-400">
+                {t("admin.hardware")}
+              </label>
               <select
                 value={settingsForm.hw_accel_mode}
                 onChange={(e) =>
@@ -613,7 +621,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
                 }
                 className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-white"
               >
-                <option value="auto">Auto</option>
+                <option value="auto">{t("common.auto")}</option>
                 <option value="nvenc">NVENC</option>
                 <option value="vaapi">VA-API</option>
                 <option value="cpu">CPU</option>
@@ -621,7 +629,7 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
             </div>
             <div className="sm:col-span-2">
               <label className="mb-1.5 block text-xs font-medium text-zinc-400">
-                Auth Bypass CIDRs
+                {t("admin.authBypassCidrs")}
               </label>
               <input
                 type="text"
@@ -640,9 +648,11 @@ export function AdminPage({ initialTab }: { initialTab?: SettingsTab }) {
                 className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-500 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-400"
               >
                 <Save className="h-4 w-4" />
-                Save
+                {t("common.save")}
               </button>
-              {settingsSaved && <span className="text-xs text-emerald-400">Saved</span>}
+              {settingsSaved && (
+                <span className="text-xs text-emerald-400">{t("common.saved")}</span>
+              )}
             </div>
           </form>
         </div>

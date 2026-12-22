@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type JASSUB from "jassub";
 import { api } from "@/api/client";
 import type { SubtitleStylePrefs, SubtitleTrack } from "@/api/types";
+import { useI18n } from "@/i18n";
 import { findActivePgsFrame, parsePgsSup, type PgsCueFrame } from "./pgsDecoder";
 import { getActiveTextCues, parseTextSubtitles, type TextCue } from "./textSubParser";
 import { parseVobSubBundle } from "./vobsubDecoder";
@@ -37,6 +38,7 @@ export function SubtitleOverlay({
   offsetMs,
   stylePrefs,
 }: SubtitleOverlayProps) {
+  const { t } = useI18n();
   const pgsCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const jassubRef = useRef<JASSUB | null>(null);
 
@@ -216,9 +218,10 @@ export function SubtitleOverlay({
     secondaryTextCues.length > 0 ? getActiveTextCues(secondaryTextCues, effectiveTime) : [];
 
   const hasBgBox = stylePrefs.bgOpacity > 0.01;
-  const primaryStrokePx = Math.max(2.6, Math.round(stylePrefs.fontSizePx * 0.16 * 10) / 10);
-  const secondaryFontPx = Math.max(14, Math.round(stylePrefs.fontSizePx * 0.82));
-  const secondaryStrokePx = Math.max(2.2, Math.round(secondaryFontPx * 0.16 * 10) / 10);
+  const primaryFontPx = Math.max(1, stylePrefs.fontSizePx);
+  const primaryStrokePx = Math.max(0.5, Math.round(primaryFontPx * 0.16 * 10) / 10);
+  const secondaryFontPx = Math.max(1, Math.round(primaryFontPx * 0.82));
+  const secondaryStrokePx = Math.max(0.5, Math.round(secondaryFontPx * 0.16 * 10) / 10);
 
   const outlineShadow =
     "0 2px 6px rgba(0, 0, 0, 0.88), 0 0 3px rgba(0, 0, 0, 0.92), 0 1px 2px rgba(0, 0, 0, 0.95)";
@@ -270,7 +273,7 @@ export function SubtitleOverlay({
                 hasBgBox ? "rounded-md px-3 py-1" : "px-2 py-0.5"
               }`}
               style={{
-                fontSize: `${stylePrefs.fontSizePx}px`,
+                fontSize: `${primaryFontPx}px`,
                 color: stylePrefs.color,
                 backgroundColor: hasBgBox
                   ? `rgba(0, 0, 0, ${stylePrefs.bgOpacity})`
@@ -290,7 +293,7 @@ export function SubtitleOverlay({
 
       {loadingSub && (
         <div className="pointer-events-none absolute right-4 top-14 z-20 rounded-md bg-black/70 px-2.5 py-1 text-[11px] text-zinc-300 backdrop-blur">
-          字幕加载中...
+          {t("player.loadingSubs")}
         </div>
       )}
     </>

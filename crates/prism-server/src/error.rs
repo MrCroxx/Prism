@@ -26,6 +26,7 @@ impl IntoResponse for ApiError {
             PrismError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
             PrismError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
             PrismError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+            PrismError::Gone(_) => (StatusCode::GONE, "gone"),
             PrismError::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             PrismError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             PrismError::Config(_)

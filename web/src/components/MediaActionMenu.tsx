@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { formatDuration } from "@/api/client";
 import type { FolderEntry, MediaItemSummary } from "@/api/types";
+import { useI18n } from "@/i18n";
 
 export type MediaMenuAction =
   | { type: "play"; item: MediaItemSummary }
@@ -175,6 +176,7 @@ export function MediaCardMenu({
   variant?: "title" | "inline";
   onAction: (action: MediaMenuAction) => void;
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const close = useCallback(() => setOpen(false), []);
   const { triggerRef, menuRef, pos } = usePortalMenu(open, close, 228);
@@ -205,10 +207,10 @@ export function MediaCardMenu({
       <button
         ref={triggerRef}
         type="button"
-        aria-label="More actions"
+        aria-label={t("menu.moreActions")}
         aria-haspopup="menu"
         aria-expanded={open}
-        title="More actions"
+        title={t("menu.moreActions")}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -232,15 +234,15 @@ export function MediaCardMenu({
               icon={<Play className="h-3.5 w-3.5" />}
               label={
                 hasPartialProgress
-                  ? `Resume (${formatDuration(item.progress?.position_ms)})`
-                  : "Play"
+                  ? t("menu.resume", { time: formatDuration(item.progress?.position_ms) })
+                  : t("menu.play")
               }
               onClick={() => trigger({ type: "play", item })}
             />
             {hasPartialProgress && (
               <MenuItem
                 icon={<RotateCcw className="h-3.5 w-3.5" />}
-                label="Play from start"
+                label={t("menu.playFromStart")}
                 onClick={() => trigger({ type: "play_from_start", item })}
               />
             )}
@@ -249,14 +251,14 @@ export function MediaCardMenu({
 
             <MenuItem
               icon={<FolderPlus className="h-3.5 w-3.5" />}
-              label="Add to group"
+              label={t("menu.addToGroup")}
               badge={groupCount > 0 ? groupCount : null}
               onClick={() => trigger({ type: "add_to_group", item })}
             />
             {activeGroup && (
               <MenuItem
                 icon={<FolderMinus className="h-3.5 w-3.5" />}
-                label={`Remove from ${activeGroup.name}`}
+                label={t("menu.removeFromGroup", { name: activeGroup.name })}
                 danger
                 onClick={() =>
                   trigger({ type: "remove_from_group", item, groupId: activeGroup.id })
@@ -269,27 +271,27 @@ export function MediaCardMenu({
             {isCompleted ? (
               <MenuItem
                 icon={<Circle className="h-3.5 w-3.5" />}
-                label="Mark as unwatched"
+                label={t("menu.markUnwatched")}
                 onClick={() => trigger({ type: "mark_unwatched", item })}
               />
             ) : (
               <MenuItem
                 icon={<CheckCircle2 className="h-3.5 w-3.5" />}
-                label="Mark as watched"
+                label={t("menu.markWatched")}
                 onClick={() => trigger({ type: "mark_watched", item })}
               />
             )}
             {hasPartialProgress && (
               <MenuItem
                 icon={<RotateCcw className="h-3.5 w-3.5" />}
-                label="Reset progress"
+                label={t("menu.resetProgress")}
                 onClick={() => trigger({ type: "reset_progress", item })}
               />
             )}
             {showOpenFolder && (
               <MenuItem
                 icon={<FolderOpen className="h-3.5 w-3.5" />}
-                label="Open folder"
+                label={t("menu.openFolder")}
                 onClick={() => trigger({ type: "open_folder", item })}
               />
             )}
@@ -298,17 +300,17 @@ export function MediaCardMenu({
 
             <MenuItem
               icon={<Info className="h-3.5 w-3.5" />}
-              label="Media info"
+              label={t("menu.mediaInfo")}
               onClick={() => trigger({ type: "info", item })}
             />
             <MenuItem
               icon={<Download className="h-3.5 w-3.5" />}
-              label="Download"
+              label={t("menu.download")}
               onClick={() => trigger({ type: "download", item })}
             />
             <MenuItem
               icon={<Link2 className="h-3.5 w-3.5" />}
-              label="Copy link"
+              label={t("menu.copyLink")}
               onClick={() => trigger({ type: "copy_link", item })}
             />
 
@@ -317,12 +319,12 @@ export function MediaCardMenu({
                 <MenuDivider />
                 <MenuItem
                   icon={<Pencil className="h-3.5 w-3.5" />}
-                  label="Rename"
+                  label={t("menu.rename")}
                   onClick={() => trigger({ type: "rename", item })}
                 />
                 <MenuItem
                   icon={<Sparkles className="h-3.5 w-3.5" />}
-                  label="Identify"
+                  label={t("menu.identify")}
                   onClick={() => trigger({ type: "identify", item })}
                 />
               </>
@@ -349,6 +351,7 @@ export function FolderCardMenu({
   variant?: "title" | "inline";
   onAction: (action: FolderMenuAction) => void;
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const close = useCallback(() => setOpen(false), []);
   const { triggerRef, menuRef, pos } = usePortalMenu(open, close, 224);
@@ -374,10 +377,10 @@ export function FolderCardMenu({
       <button
         ref={triggerRef}
         type="button"
-        aria-label="Folder actions"
+        aria-label={t("menu.folderActions")}
         aria-haspopup="menu"
         aria-expanded={open}
-        title="Folder actions"
+        title={t("menu.folderActions")}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -399,19 +402,19 @@ export function FolderCardMenu({
           >
             <MenuItem
               icon={<FolderOpen className="h-3.5 w-3.5" />}
-              label="Open folder"
+              label={t("menu.openFolder")}
               onClick={() => trigger({ type: "open", folder })}
             />
             <MenuItem
               icon={<FolderPlus className="h-3.5 w-3.5" />}
-              label="Add to group"
+              label={t("menu.addToGroup")}
               badge={groupCount > 0 ? groupCount : null}
               onClick={() => trigger({ type: "add_to_group", folder })}
             />
             {activeGroup && (
               <MenuItem
                 icon={<FolderMinus className="h-3.5 w-3.5" />}
-                label={`Remove from ${activeGroup.name}`}
+                label={t("menu.removeFromGroup", { name: activeGroup.name })}
                 danger
                 onClick={() =>
                   trigger({ type: "remove_from_group", folder, groupId: activeGroup.id })
@@ -423,7 +426,7 @@ export function FolderCardMenu({
                 <MenuDivider />
                 <MenuItem
                   icon={<Pencil className="h-3.5 w-3.5" />}
-                  label="Rename folder"
+                  label={t("menu.renameFolder")}
                   onClick={() => trigger({ type: "rename", folder })}
                 />
               </>
