@@ -29,6 +29,7 @@ import type {
   MediaItemSummary,
   MetadataCandidate,
 } from "@/api/types";
+import { useI18n } from "@/i18n";
 
 function ModalFrame({
   title,
@@ -45,6 +46,7 @@ function ModalFrame({
   onClose: () => void;
   children: React.ReactNode;
 }) {
+  const { t } = useI18n();
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -76,7 +78,7 @@ function ModalFrame({
             type="button"
             onClick={onClose}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-900 hover:text-white"
-            aria-label="Close"
+            aria-label={t("common.close")}
           >
             <X className="h-4 w-4" />
           </button>
@@ -114,6 +116,7 @@ export function GroupPickerModal({
   onClose: () => void;
   onToast?: (msg: string) => void;
 }) {
+  const { t } = useI18n();
   const qc = useQueryClient();
   const [newName, setNewName] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -200,7 +203,7 @@ export function GroupPickerModal({
       });
       await qc.invalidateQueries({ queryKey: ["groups"] });
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to create group");
+      setError(err instanceof ApiError ? err.message : t("dialog.createGroupFailed"));
     } finally {
       setCreating(false);
     }
@@ -236,10 +239,10 @@ export function GroupPickerModal({
       }
       await Promise.all(ops);
       await invalidateGroupQueries();
-      onToast?.("Groups updated");
+      onToast?.(t("toast.groupsUpdated"));
       onClose();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : "Failed to update groups");
+      setError(e instanceof ApiError ? e.message : t("dialog.updateGroupsFailed"));
     } finally {
       setSaving(false);
     }
@@ -255,7 +258,7 @@ export function GroupPickerModal({
 
   return (
     <ModalFrame
-      title="Group"
+      title={t("dialog.group")}
       subtitle={subtitle}
       onClose={onClose}
       footer={
@@ -266,7 +269,7 @@ export function GroupPickerModal({
             onClick={onClose}
             className="rounded-lg border border-zinc-800 px-3.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-900 hover:text-white disabled:opacity-40"
           >
-            Cancel
+            {t("common.cancel")}
           </button>
           <button
             type="button"
@@ -275,7 +278,7 @@ export function GroupPickerModal({
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-400 disabled:opacity-40"
           >
             <Check className="h-3.5 w-3.5" />
-            {saving ? "..." : "Confirm"}
+            {saving ? "..." : t("common.confirm")}
           </button>
         </div>
       }
@@ -286,7 +289,7 @@ export function GroupPickerModal({
             type="text"
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
-            placeholder="New group..."
+            placeholder={t("dialog.newGroupPlaceholder")}
             maxLength={100}
             className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-white placeholder-zinc-500 outline-none focus:border-indigo-500"
           />
@@ -296,7 +299,7 @@ export function GroupPickerModal({
             className="inline-flex h-8.5 shrink-0 items-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:opacity-40"
           >
             <Plus className="h-3.5 w-3.5" />
-            Create
+            {t("common.create")}
           </button>
         </form>
 
@@ -307,7 +310,7 @@ export function GroupPickerModal({
         )}
 
         {groupsQuery.isLoading || !initialized ? (
-          <div className="py-6 text-center text-xs text-zinc-500">Loading...</div>
+          <div className="py-6 text-center text-xs text-zinc-500">{t("common.loading")}</div>
         ) : groups.length > 0 ? (
           <div className="space-y-1.5">
             {groups.map((g) => {
@@ -365,6 +368,7 @@ export function GroupFormModal({
   onSaved?: (saved: MediaGroup) => void;
   onDeleted?: (groupId: string) => void;
 }) {
+  const { t } = useI18n();
   const qc = useQueryClient();
   const [name, setName] = useState(group?.name ?? "");
   const [description, setDescription] = useState(group?.description ?? "");
@@ -389,7 +393,7 @@ export function GroupFormModal({
       onClose();
     },
     onError: (e) => {
-      setError(e instanceof ApiError ? e.message : "Failed to save group");
+      setError(e instanceof ApiError ? e.message : t("dialog.saveGroupFailed"));
     },
   });
 
@@ -411,12 +415,15 @@ export function GroupFormModal({
       onClose();
     },
     onError: (e) => {
-      setError(e instanceof ApiError ? e.message : "Failed to delete group");
+      setError(e instanceof ApiError ? e.message : t("dialog.deleteGroupFailed"));
     },
   });
 
   return (
-    <ModalFrame title={group ? "Group Settings" : "New Group"} onClose={onClose}>
+    <ModalFrame
+      title={group ? t("dialog.groupSettings") : t("dialog.newGroup")}
+      onClose={onClose}
+    >
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -426,12 +433,12 @@ export function GroupFormModal({
         className="space-y-4"
       >
         <div className="space-y-1.5">
-          <label className="block text-xs font-medium text-zinc-300">Name</label>
+          <label className="block text-xs font-medium text-zinc-300">{t("dialog.name")}</label>
           <input
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="Name"
+            placeholder={t("dialog.name")}
             maxLength={100}
             autoFocus
             className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white placeholder-zinc-500 outline-none focus:border-indigo-500"
@@ -439,12 +446,14 @@ export function GroupFormModal({
         </div>
 
         <div className="space-y-1.5">
-          <label className="block text-xs font-medium text-zinc-300">Description</label>
+          <label className="block text-xs font-medium text-zinc-300">
+            {t("dialog.description")}
+          </label>
           <input
             type="text"
             value={description}
             onChange={(e) => setDescription(e.target.value)}
-            placeholder="Optional"
+            placeholder={t("common.optional")}
             maxLength={200}
             className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white placeholder-zinc-500 outline-none focus:border-indigo-500"
           />
@@ -459,11 +468,10 @@ export function GroupFormModal({
         >
           <div className="min-w-0">
             <div className="text-xs font-medium text-zinc-200">
-              Hide from Continue Watching
+              {t("dialog.hideFromContinue")}
             </div>
             <div className="mt-0.5 text-[11px] text-zinc-400">
-              Don&apos;t show videos in this group in the home page Continue Watching row. Playback
-              progress is still saved.
+              {t("dialog.hideFromContinueDesc")}
             </div>
           </div>
           <span
@@ -496,14 +504,14 @@ export function GroupFormModal({
                     onClick={() => deleteMut.mutate()}
                     className="rounded-lg bg-red-500/90 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-40"
                   >
-                    Confirm Delete
+                    {t("dialog.confirmDelete")}
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmDelete(false)}
                     className="rounded-lg border border-zinc-700 px-2 py-1.5 text-xs text-zinc-400 hover:text-white"
                   >
-                    Cancel
+                    {t("common.cancel")}
                   </button>
                 </div>
               ) : (
@@ -513,7 +521,7 @@ export function GroupFormModal({
                   className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-400 transition hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-300"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  Delete
+                  {t("common.delete")}
                 </button>
               ))}
           </div>
@@ -524,7 +532,7 @@ export function GroupFormModal({
               onClick={onClose}
               className="rounded-lg border border-zinc-700 px-3.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white"
             >
-              Cancel
+              {t("common.cancel")}
             </button>
             <button
               type="submit"
@@ -532,7 +540,7 @@ export function GroupFormModal({
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-400 disabled:opacity-40"
             >
               <FolderPlus className="h-3.5 w-3.5" />
-              {group ? "Save" : "Create"}
+              {group ? t("common.save") : t("common.create")}
             </button>
           </div>
         </div>
@@ -552,6 +560,7 @@ export function MediaInfoModal({
   onClose: () => void;
   onToast?: (msg: string) => void;
 }) {
+  const { t } = useI18n();
   const detailQuery = useQuery({
     queryKey: ["item", item.id],
     queryFn: () => api.getItem(item.id),
@@ -567,7 +576,7 @@ export function MediaInfoModal({
   const copyPath = async () => {
     try {
       await navigator.clipboard.writeText(summary.rel_path || summary.file_name);
-      onToast?.("File path copied");
+      onToast?.(t("toast.filePathCopied"));
     } catch {
       // ignore
     }
@@ -590,7 +599,7 @@ export function MediaInfoModal({
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-400"
           >
             <Play className="h-3.5 w-3.5 fill-current" />
-            Watch
+            {t("dialog.watch")}
           </Link>
           <a
             href={`/api/v1/stream/${encodeURIComponent(summary.id)}/direct?download=1`}
@@ -598,7 +607,7 @@ export function MediaInfoModal({
             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-700 hover:text-white"
           >
             <Download className="h-3.5 w-3.5" />
-            Download
+            {t("menu.download")}
           </a>
           <button
             type="button"
@@ -606,30 +615,30 @@ export function MediaInfoModal({
             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:text-white"
           >
             <Copy className="h-3.5 w-3.5" />
-            Copy path
+            {t("dialog.copyPath")}
           </button>
         </div>
 
         {/* File & Basic Metadata */}
         <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/40 p-3.5 space-y-2">
           <div className="grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-3">
-            <InfoCell label="Resolution" value={summary.width && summary.height ? `${summary.width}×${summary.height}${res ? ` (${res})` : ""}` : "—"} />
-            <InfoCell label="Duration" value={formatDuration(summary.duration_ms)} />
-            <InfoCell label="File Size" value={formatBytes(summary.file_size)} />
-            <InfoCell label="Video" value={summary.video_codec?.toUpperCase() ?? "—"} />
-            <InfoCell label="Audio" value={summary.audio_codec?.toUpperCase() ?? "—"} />
-            <InfoCell label="HDR" value={summary.hdr_format ?? "SDR"} />
-            <InfoCell label="Container" value={summary.container?.toUpperCase() ?? "—"} />
+            <InfoCell label={t("dialog.resolution")} value={summary.width && summary.height ? `${summary.width}×${summary.height}${res ? ` (${res})` : ""}` : "—"} />
+            <InfoCell label={t("dialog.duration")} value={formatDuration(summary.duration_ms)} />
+            <InfoCell label={t("dialog.fileSize")} value={formatBytes(summary.file_size)} />
+            <InfoCell label={t("dialog.video")} value={summary.video_codec?.toUpperCase() ?? "—"} />
+            <InfoCell label={t("dialog.audio")} value={summary.audio_codec?.toUpperCase() ?? "—"} />
+            <InfoCell label={t("dialog.hdr")} value={summary.hdr_format ?? "SDR"} />
+            <InfoCell label={t("dialog.container")} value={summary.container?.toUpperCase() ?? "—"} />
             <InfoCell
-              label="Bitrate"
+              label={t("dialog.bitrate")}
               value={detail?.bitrate ? `${(detail.bitrate / 1_000_000).toFixed(1)} Mbps` : "—"}
             />
-            <InfoCell label="Library" value={summary.library_name ?? "—"} />
+            <InfoCell label={t("dialog.library")} value={summary.library_name ?? "—"} />
           </div>
 
           <div className="border-t border-zinc-800/80 pt-2">
             <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-              Path
+              {t("dialog.path")}
             </div>
             <div className="mt-0.5 break-all font-mono text-[11px] text-zinc-300">
               {summary.rel_path || summary.file_name}
@@ -638,13 +647,13 @@ export function MediaInfoModal({
         </div>
 
         {detailQuery.isLoading && (
-          <div className="py-3 text-center text-zinc-500">Loading...</div>
+          <div className="py-3 text-center text-zinc-500">{t("common.loading")}</div>
         )}
 
         {detail?.overview && (
           <div className="space-y-1">
             <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-              Overview
+              {t("dialog.overview")}
             </div>
             <p className="leading-relaxed text-zinc-300">{detail.overview}</p>
           </div>
@@ -653,7 +662,7 @@ export function MediaInfoModal({
         {videoStreams.length > 0 && (
           <div className="space-y-1.5">
             <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-              Video Streams ({videoStreams.length})
+              {t("dialog.videoStreams", { count: videoStreams.length })}
             </div>
             <div className="space-y-1">
               {videoStreams.map((s) => (
@@ -679,7 +688,7 @@ export function MediaInfoModal({
         {audioStreams.length > 0 && (
           <div className="space-y-1.5">
             <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-              Audio Tracks ({audioStreams.length})
+              {t("dialog.audioTracks", { count: audioStreams.length })}
             </div>
             <div className="space-y-1">
               {audioStreams.map((s) => (
@@ -695,7 +704,7 @@ export function MediaInfoModal({
                   {s.title && <span className="truncate text-zinc-400">· {s.title}</span>}
                   {s.is_default && (
                     <span className="rounded bg-indigo-500/20 px-1 text-[10px] text-indigo-300">
-                      Default
+                      {t("common.default")}
                     </span>
                   )}
                 </div>
@@ -707,7 +716,7 @@ export function MediaInfoModal({
         {subtitles.length > 0 && (
           <div className="space-y-1.5">
             <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-              Subtitles ({subtitles.length})
+              {t("dialog.subtitlesCount", { count: subtitles.length })}
             </div>
             <div className="space-y-1">
               {subtitles.map((sub) => (
@@ -753,6 +762,7 @@ export function ItemRenameModal({
   onClose: () => void;
   onToast?: (msg: string) => void;
 }) {
+  const { t } = useI18n();
   const qc = useQueryClient();
   const [title, setTitle] = useState(item.custom_title ?? item.display_title);
   const [origTitle, setOrigTitle] = useState(item.custom_original_title ?? item.original_title ?? "");
@@ -771,14 +781,14 @@ export function ItemRenameModal({
         qc.invalidateQueries({ queryKey: ["continue-watching"] }),
         qc.invalidateQueries({ queryKey: ["item", item.id] }),
       ]);
-      onToast?.("Title updated");
+      onToast?.(t("toast.titleUpdated"));
       onClose();
     },
   });
 
   return (
     <ModalFrame
-      title="Rename / Version Note"
+      title={t("dialog.renameTitle")}
       subtitle={item.file_name}
       maxWidth="max-w-lg"
       onClose={onClose}
@@ -789,7 +799,7 @@ export function ItemRenameModal({
             type="text"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
-            placeholder="Title"
+            placeholder={t("dialog.title")}
             className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
           />
           <button
@@ -800,7 +810,7 @@ export function ItemRenameModal({
               setOrigTitle(a);
             }}
             className="flex h-9 items-center justify-center rounded-lg border border-zinc-800 px-2.5 text-zinc-400 hover:text-white"
-            title="Swap titles"
+            title={t("dialog.swapTitles")}
           >
             <ArrowLeftRight className="h-3.5 w-3.5" />
           </button>
@@ -808,7 +818,7 @@ export function ItemRenameModal({
             type="text"
             value={origTitle}
             onChange={(e) => setOrigTitle(e.target.value)}
-            placeholder="Original title"
+            placeholder={t("dialog.originalTitle")}
             className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
           />
         </div>
@@ -816,7 +826,7 @@ export function ItemRenameModal({
           type="text"
           value={note}
           onChange={(e) => setNote(e.target.value)}
-          placeholder="Version note"
+          placeholder={t("dialog.versionNote")}
           className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
         />
         <div className="flex items-center justify-between gap-2 pt-1">
@@ -833,7 +843,7 @@ export function ItemRenameModal({
             className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-white"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            Reset
+            {t("common.reset")}
           </button>
           <div className="flex items-center gap-2">
             <button
@@ -841,7 +851,7 @@ export function ItemRenameModal({
               onClick={onClose}
               className="rounded-lg border border-zinc-800 px-3 py-1.5 text-xs text-zinc-300 hover:text-white"
             >
-              Cancel
+              {t("common.cancel")}
             </button>
             <button
               type="button"
@@ -856,7 +866,7 @@ export function ItemRenameModal({
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-400"
             >
               <Check className="h-3.5 w-3.5" />
-              Save
+              {t("common.save")}
             </button>
           </div>
         </div>
@@ -874,6 +884,7 @@ export function FolderRenameModal({
   onClose: () => void;
   onToast?: (msg: string) => void;
 }) {
+  const { t } = useI18n();
   const qc = useQueryClient();
   const [title, setTitle] = useState(folder.custom_title ?? folder.display_name);
   const [origTitle, setOrigTitle] = useState(
@@ -897,14 +908,14 @@ export function FolderRenameModal({
         qc.invalidateQueries({ queryKey: ["browse"] }),
         qc.invalidateQueries({ queryKey: ["folder-tree"] }),
       ]);
-      onToast?.("Folder title updated");
+      onToast?.(t("toast.folderTitleUpdated"));
       onClose();
     },
   });
 
   return (
     <ModalFrame
-      title="Rename Folder"
+      title={t("dialog.renameFolder")}
       subtitle={folder.path || folder.name}
       maxWidth="max-w-lg"
       onClose={onClose}
@@ -915,7 +926,7 @@ export function FolderRenameModal({
             type="text"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
-            placeholder="Title"
+            placeholder={t("dialog.title")}
             className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
           />
           <button
@@ -926,7 +937,7 @@ export function FolderRenameModal({
               setOrigTitle(a);
             }}
             className="flex h-9 items-center justify-center rounded-lg border border-zinc-800 px-2.5 text-zinc-400 hover:text-white"
-            title="Swap titles"
+            title={t("dialog.swapTitles")}
           >
             <ArrowLeftRight className="h-3.5 w-3.5" />
           </button>
@@ -934,7 +945,7 @@ export function FolderRenameModal({
             type="text"
             value={origTitle}
             onChange={(e) => setOrigTitle(e.target.value)}
-            placeholder="Original title"
+            placeholder={t("dialog.originalTitle")}
             className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
           />
         </div>
@@ -942,7 +953,7 @@ export function FolderRenameModal({
           type="text"
           value={note}
           onChange={(e) => setNote(e.target.value)}
-          placeholder="Version note"
+          placeholder={t("dialog.versionNote")}
           className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
         />
         <div className="flex items-center justify-between gap-2 pt-1">
@@ -959,7 +970,7 @@ export function FolderRenameModal({
             className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-white"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            Reset
+            {t("common.reset")}
           </button>
           <div className="flex items-center gap-2">
             <button
@@ -967,7 +978,7 @@ export function FolderRenameModal({
               onClick={onClose}
               className="rounded-lg border border-zinc-800 px-3 py-1.5 text-xs text-zinc-300 hover:text-white"
             >
-              Cancel
+              {t("common.cancel")}
             </button>
             <button
               type="button"
@@ -982,7 +993,7 @@ export function FolderRenameModal({
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-400"
             >
               <Check className="h-3.5 w-3.5" />
-              Save
+              {t("common.save")}
             </button>
           </div>
         </div>
@@ -1002,6 +1013,7 @@ export function ItemIdentifyModal({
   onClose: () => void;
   onToast?: (msg: string) => void;
 }) {
+  const { t } = useI18n();
   const qc = useQueryClient();
   const [searchQ, setSearchQ] = useState(item.display_title);
   const [provider, setProvider] = useState<"tmdb" | "bangumi">("tmdb");
@@ -1018,7 +1030,7 @@ export function ItemIdentifyModal({
         qc.invalidateQueries({ queryKey: ["continue-watching"] }),
         qc.invalidateQueries({ queryKey: ["item", item.id] }),
       ]);
-      onToast?.("Metadata matched");
+      onToast?.(t("toast.metadataMatched"));
       onClose();
     },
   });
@@ -1032,7 +1044,7 @@ export function ItemIdentifyModal({
         qc.invalidateQueries({ queryKey: ["continue-watching"] }),
         qc.invalidateQueries({ queryKey: ["item", item.id] }),
       ]);
-      onToast?.("Metadata cleared");
+      onToast?.(t("toast.metadataCleared"));
       onClose();
     },
   });
@@ -1051,7 +1063,7 @@ export function ItemIdentifyModal({
 
   return (
     <ModalFrame
-      title="Identify Metadata"
+      title={t("dialog.identifyTitle")}
       subtitle={item.file_name}
       maxWidth="max-w-xl"
       onClose={onClose}
@@ -1065,7 +1077,7 @@ export function ItemIdentifyModal({
             onKeyDown={(e) => {
               if (e.key === "Enter") void runSearch();
             }}
-            placeholder="Title..."
+            placeholder={t("dialog.titlePlaceholder")}
             className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-sm text-white outline-none focus:border-indigo-500"
           />
           <select
@@ -1083,7 +1095,7 @@ export function ItemIdentifyModal({
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-400"
           >
             <Search className="h-3.5 w-3.5" />
-            {searching ? "..." : "Search"}
+            {searching ? "..." : t("common.search")}
           </button>
           {item.meta_status === "matched" && (
             <button
@@ -1091,17 +1103,17 @@ export function ItemIdentifyModal({
               onClick={() => unmatchMut.mutate()}
               disabled={unmatchMut.isPending}
               className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-white"
-              title="Unmatch"
+              title={t("dialog.unmatch")}
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              Unmatch
+              {t("dialog.unmatch")}
             </button>
           )}
         </div>
 
         {results.length === 0 ? (
           searched ? (
-            <div className="py-6 text-center text-xs text-zinc-500">No results</div>
+            <div className="py-6 text-center text-xs text-zinc-500">{t("dialog.noResults")}</div>
           ) : null
         ) : (
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -1133,7 +1145,7 @@ export function ItemIdentifyModal({
                   className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-indigo-500/20 px-2.5 py-1 text-xs font-medium text-indigo-300 hover:bg-indigo-500/35"
                 >
                   <Check className="h-3.5 w-3.5" />
-                  Apply
+                  {t("common.apply")}
                 </button>
               </div>
             ))}

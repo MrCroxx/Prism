@@ -48,6 +48,12 @@ pub struct PlaybackDecision {
     pub hdr_tonemap: bool,
     pub hw_backend: HwBackend,
     pub selected_audio_stream: Option<i32>,
+    #[serde(default)]
+    pub user_quality_capped: bool,
+    #[serde(default)]
+    pub effective_output_height: Option<i32>,
+    #[serde(default)]
+    pub source_color_transfer: Option<String>,
     pub reasons: Vec<String>,
 }
 
@@ -156,13 +162,21 @@ pub fn decide_playback(
     }
 
     // Check HDR compatibility
+    let video_color_transfer = primary_video
+        .and_then(|s| s.color_transfer.as_deref())
+        .map(|s| s.to_lowercase());
     let is_hdr = summary.hdr_format.is_some();
     let is_dovi = summary
         .hdr_format
         .as_deref()
         .map(|h| h.contains("Dolby"))
         .unwrap_or(false);
-    let hdr_tonemap = is_hdr && (!caps.supports_hdr10 || (is_dovi && !caps.is_safari));
+    // Dolby Vision Profile 8.1 carries a standard HDR10 (smpte2084) base layer that HDR-capable
+    // Chromium/Edge displays can render natively via Direct Stream; only non-HDR10 DoVi (e.g.
+    // Profile 5 IPTPQc2) requires Safari or server-side tone mapping.
+    let dovi_has_hdr10_base = video_color_transfer.as_deref() == Some("smpte2084");
+    let hdr_tonemap =
+        is_hdr && (!caps.supports_hdr10 || (is_dovi && !caps.is_safari && !dovi_has_hdr10_base));
     if hdr_tonemap {
         reasons.push(format!(
             "HDR ({}) -> SDR tone-mapping enabled for client display",
@@ -170,14 +184,20 @@ pub fn decide_playback(
         ));
     }
 
-    // Check bitrate / resolution cap
+    // Check bitrate / resolution cap.
+    // Use equivalent 16:9 height so ultrawide 2.39:1 cinema rips (e.g. 3840x1600 -> 2160,
+    // 1920x800 -> 1080) are classified in their true resolution tier rather than downgraded.
+    let source_width = summary.width.unwrap_or(1920);
     let source_height = summary.height.unwrap_or(1080);
+    let equiv_16_9_height = (source_width * 9 + 8) / 16;
+    let effective_source_height = source_height.max(equiv_16_9_height);
     let source_bitrate = detail.bitrate.unwrap_or(0);
     let height_exceeded = caps.max_height.map(|mh| source_height > mh).unwrap_or(false);
     let bitrate_exceeded = caps
         .max_bitrate_bps
         .map(|mb| source_bitrate > 0 && source_bitrate > mb)
         .unwrap_or(false);
+    let user_quality_capped = caps.max_height.is_some() || caps.max_bitrate_bps.is_some();
 
     if height_exceeded || bitrate_exceeded {
         reasons.push("User selected quality cap".to_string());
@@ -224,6 +244,9 @@ pub fn decide_playback(
             hdr_tonemap: false,
             hw_backend: hw.active_backend,
             selected_audio_stream: selected_audio.map(|a| a.index),
+            user_quality_capped: false,
+            effective_output_height: Some(effective_source_height),
+            source_color_transfer: video_color_transfer,
             reasons: vec!["Direct Play (original file, zero transcode)".to_string()],
         };
     }
@@ -246,6 +269,9 @@ pub fn decide_playback(
             hdr_tonemap: false,
             hw_backend: hw.active_backend,
             selected_audio_stream: selected_audio.map(|a| a.index),
+            user_quality_capped: false,
+            effective_output_height: Some(effective_source_height),
+            source_color_transfer: video_color_transfer,
             reasons,
         };
     }
@@ -255,31 +281,54 @@ pub fn decide_playback(
         .backends
         .iter()
         .find(|b| b.backend == hw.active_backend);
-    let can_encode_hevc = active_cap.map(|b| b.hevc_encode).unwrap_or(false);
+    // CPU transcode always uses libx264 for real-time speed; only HW backends encode HEVC live.
+    let can_encode_hevc = hw.active_backend != HwBackend::Cpu
+        && active_cap.map(|b| b.hevc_encode).unwrap_or(false);
+
+    let target_height = caps
+        .max_height
+        .filter(|&mh| source_height > mh)
+        .map(|mh| mh.min(source_height));
+    let effective_output_height = match target_height {
+        Some(th) => {
+            let scale_ratio = (th as f64 / source_height.max(1) as f64).min(1.0);
+            ((effective_source_height as f64) * scale_ratio).round() as i32
+        }
+        None => effective_source_height,
+    };
+
     // Prefer HEVC for Safari/4K when HW supports it; otherwise H.264 for universal fast decode
     let target_video_codec = if caps.supports_hevc
         && can_encode_hevc
         && !hdr_tonemap
-        && caps.max_height.unwrap_or(source_height) >= 1440
+        && effective_output_height >= 1400
     {
         "hevc".to_string()
     } else {
         "h264".to_string()
     };
 
-    let target_height = caps.max_height.map(|mh| mh.min(source_height));
-    let target_bitrate_bps = caps.max_bitrate_bps.or_else(|| {
-        let h = target_height.unwrap_or(source_height);
-        Some(if h >= 2160 {
-            24_000_000
-        } else if h >= 1080 {
-            10_000_000
-        } else if h >= 720 {
-            4_500_000
-        } else {
-            2_000_000
+    // "原画" (Original / auto, i.e. no user height or bitrate cap): leave target_bitrate_bps as
+    // `None` so encoders run pure unconstrained CRF/CQ without artificial VBV bitrate caps.
+    // Explicit quality tiers carry their own max_bitrate_bps ceiling (or fallback tier cap if only
+    // max_height was specified).
+    let target_bitrate_bps = if !user_quality_capped {
+        None
+    } else {
+        caps.max_bitrate_bps.or_else(|| {
+            Some(if effective_output_height >= 2100 {
+                60_000_000
+            } else if effective_output_height >= 1400 {
+                35_000_000
+            } else if effective_output_height >= 1040 {
+                20_000_000
+            } else if effective_output_height >= 700 {
+                8_000_000
+            } else {
+                3_000_000
+            })
         })
-    });
+    };
 
     PlaybackDecision {
         play_method: PlayMethod::Transcode,
@@ -292,6 +341,9 @@ pub fn decide_playback(
         hdr_tonemap,
         hw_backend: hw.active_backend,
         selected_audio_stream: selected_audio.map(|a| a.index),
+        user_quality_capped,
+        effective_output_height: Some(effective_output_height),
+        source_color_transfer: video_color_transfer,
         reasons,
     }
 }
@@ -431,5 +483,63 @@ mod tests {
         let dec_420 = decide_playback(&detail_420, &ios_caps(), &sample_hw());
         assert_eq!(dec_420.play_method, PlayMethod::DirectStream);
         assert!(dec_420.video_copy);
+    }
+
+    #[test]
+    fn original_quality_transcode_is_uncapped_and_tracks_true_ultrawide_tier() {
+        // 1920x800 (2.40:1 1080p) in Original ("auto") mode: effective height 1080, no bitrate cap
+        let mut detail_1080w = sample_detail("h264", Some("yuv420p10le"), Some("High 10"));
+        detail_1080w.summary.width = Some(1920);
+        detail_1080w.summary.height = Some(800);
+        let dec_1080w = decide_playback(&detail_1080w, &ios_caps(), &sample_hw());
+        assert_eq!(dec_1080w.play_method, PlayMethod::Transcode);
+        assert_eq!(dec_1080w.effective_output_height, Some(1080));
+        assert_eq!(dec_1080w.target_bitrate_bps, None);
+        assert!(!dec_1080w.user_quality_capped);
+
+        // 3840x1600 (2.40:1 4K) HDR -> SDR in Original mode: effective height 2160, uncapped
+        let mut detail_4kw = sample_detail("hevc", Some("yuv420p10le"), Some("Main 10"));
+        detail_4kw.summary.width = Some(3840);
+        detail_4kw.summary.height = Some(1600);
+        detail_4kw.summary.hdr_format = Some("HDR10".to_string());
+        let mut sdr_caps = ios_caps();
+        sdr_caps.supports_hdr10 = false;
+        let dec_4kw = decide_playback(&detail_4kw, &sdr_caps, &sample_hw());
+        assert_eq!(dec_4kw.play_method, PlayMethod::Transcode);
+        assert!(dec_4kw.hdr_tonemap);
+        assert_eq!(dec_4kw.effective_output_height, Some(2160));
+        assert_eq!(dec_4kw.target_bitrate_bps, None);
+        assert_eq!(dec_4kw.target_video_codec, "h264");
+
+        // Explicit capped tier (e.g. 1080P · 12M) applies exact max_bitrate_bps
+        let mut capped_caps = ios_caps();
+        capped_caps.max_height = Some(1080);
+        capped_caps.max_bitrate_bps = Some(12_000_000);
+        let dec_capped = decide_playback(&detail_4kw, &capped_caps, &sample_hw());
+        assert_eq!(dec_capped.play_method, PlayMethod::Transcode);
+        assert!(dec_capped.user_quality_capped);
+        assert_eq!(dec_capped.target_height, Some(1080));
+        assert_eq!(dec_capped.target_bitrate_bps, Some(12_000_000));
+    }
+
+    #[test]
+    fn dovi_profile8_hdr10_base_uses_direct_stream_on_hdr_chrome() {
+        let mut detail = sample_detail("hevc", Some("yuv420p10le"), Some("Main 10"));
+        detail.summary.hdr_format = Some("Dolby Vision".to_string());
+        detail.streams[0].color_transfer = Some("smpte2084".to_string());
+
+        let mut chrome_hdr = ios_caps();
+        chrome_hdr.is_safari = false;
+        chrome_hdr.supports_hdr10 = true;
+
+        let dec = decide_playback(&detail, &chrome_hdr, &sample_hw());
+        assert_eq!(dec.play_method, PlayMethod::DirectStream);
+        assert!(!dec.hdr_tonemap);
+
+        // Profile 5 DoVi (no smpte2084 base) still tonemaps on non-Safari
+        detail.streams[0].color_transfer = None;
+        let dec_p5 = decide_playback(&detail, &chrome_hdr, &sample_hw());
+        assert_eq!(dec_p5.play_method, PlayMethod::Transcode);
+        assert!(dec_p5.hdr_tonemap);
     }
 }

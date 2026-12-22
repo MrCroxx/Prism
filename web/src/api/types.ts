@@ -257,6 +257,9 @@ export interface PlaybackDecision {
   hdr_tonemap: boolean;
   hw_backend: HwBackend;
   selected_audio_stream: number | null;
+  user_quality_capped?: boolean;
+  effective_output_height?: number | null;
+  source_color_transfer?: string | null;
   reasons: string[];
 }
 

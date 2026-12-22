@@ -26,6 +26,9 @@ pub enum PrismError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    #[error("gone: {0}")]
+    Gone(String),
+
     #[error("bad request: {0}")]
     BadRequest(String),
 

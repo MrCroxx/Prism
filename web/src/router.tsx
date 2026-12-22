@@ -11,7 +11,9 @@ import { Activity, Loader2, LogOut, Settings, Users } from "lucide-react";
 import { api } from "@/api/client";
 import type { JobRecord } from "@/api/types";
 import { JobRow } from "@/components/JobRow";
+import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { PrismLogo } from "@/components/PrismLogo";
+import { useI18n } from "@/i18n";
 import { AuthPage } from "@/pages/AuthPage";
 import { HomePage, type BrowseMode } from "@/pages/HomePage";
 
@@ -23,10 +25,12 @@ const AdminPage = lazy(() =>
 );
 
 function RouteFallback() {
-  return <div className="py-16 text-center text-sm text-zinc-500">Loading...</div>;
+  const { t } = useI18n();
+  return <div className="py-16 text-center text-sm text-zinc-500">{t("common.loading")}</div>;
 }
 
 function AppShell() {
+  const { t } = useI18n();
   const qc = useQueryClient();
   const [showSwitchLogin, setShowSwitchLogin] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
@@ -84,7 +88,7 @@ function AppShell() {
   if (meQuery.isLoading || (meQuery.isError && authStatus.isLoading)) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-zinc-950 text-sm text-zinc-500">
-        Loading...
+        {t("common.loading")}
       </div>
     );
   }
@@ -133,7 +137,7 @@ function AppShell() {
                   ? "border-indigo-500/45 bg-indigo-500/15 text-indigo-200"
                   : "border-zinc-700/80 bg-zinc-950/55 text-zinc-300 hover:border-zinc-600 hover:bg-zinc-800/80 hover:text-white"
               }`}
-              title="Task queue"
+              title={t("nav.taskQueue")}
             >
               {activeCount > 0 ? (
                 <>
@@ -145,7 +149,7 @@ function AppShell() {
                             ? ` · ${Math.round((runningJob.progress_current / runningJob.progress_total) * 100)}%`
                             : ""
                         }`
-                      : `${activeCount} queued`}
+                      : t("nav.queued", { count: activeCount })}
                   </span>
                   <span className="sm:hidden tabular-nums">{activeCount}</span>
                 </>
@@ -162,20 +166,20 @@ function AppShell() {
                 />
                 <div className="absolute right-0 top-10 z-40 w-80 max-w-[90vw] overflow-hidden rounded-2xl border border-zinc-700/85 bg-zinc-900/98 shadow-2xl shadow-black/80 ring-1 ring-white/10 backdrop-blur-xl">
                   <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-2.5 text-xs">
-                    <span className="font-semibold text-white">Task Queue</span>
+                    <span className="font-semibold text-white">{t("nav.taskQueue")}</span>
                     {user.role === "admin" && (
                       <Link
                         to="/admin"
                         onClick={() => setQueueOpen(false)}
                         className="text-indigo-400 hover:underline"
                       >
-                        Manage
+                        {t("nav.manage")}
                       </Link>
                     )}
                   </div>
                   <div className="max-h-72 divide-y divide-zinc-900 overflow-y-auto">
                     {jobs.length === 0 ? (
-                      <div className="py-8 text-center text-xs text-zinc-500">Idle</div>
+                      <div className="py-8 text-center text-xs text-zinc-500">{t("nav.idle")}</div>
                     ) : (
                       jobs.slice(0, 8).map((job) => <JobRow key={job.id} job={job} />)
                     )}
@@ -184,11 +188,13 @@ function AppShell() {
               </>
             )}
 
+            <LanguageSwitcher />
+
             {user.role === "admin" && (
               <Link
                 to="/admin"
                 className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700/80 bg-zinc-950/55 text-zinc-300 hover:border-zinc-600 hover:bg-zinc-800/80 hover:text-white"
-                title="Settings"
+                title={t("nav.settings")}
               >
                 <Settings className="h-3.5 w-3.5" />
               </Link>
@@ -198,7 +204,7 @@ function AppShell() {
               type="button"
               onClick={() => setShowSwitchLogin(true)}
               className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700/80 bg-zinc-950/55 text-zinc-300 hover:border-zinc-600 hover:bg-zinc-800/80 hover:text-white"
-              title={`Switch user (${user.username})`}
+              title={t("nav.switchUser", { username: user.username })}
             >
               <Users className="h-3.5 w-3.5" />
             </button>
@@ -212,7 +218,7 @@ function AppShell() {
                 await qc.invalidateQueries({ queryKey: ["me"] });
               }}
               className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700/80 bg-zinc-950/55 text-zinc-300 hover:border-zinc-600 hover:bg-zinc-800/80 hover:text-white"
-              title="Sign out"
+              title={t("nav.signOut")}
             >
               <LogOut className="h-3.5 w-3.5" />
             </button>

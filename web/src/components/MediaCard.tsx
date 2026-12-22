@@ -13,6 +13,7 @@ import {
   type FolderMenuAction,
   type MediaMenuAction,
 } from "@/components/MediaActionMenu";
+import { useI18n } from "@/i18n";
 
 function formatTopBadge(
   isBluray: boolean,
@@ -133,6 +134,7 @@ export function MediaCard({
   showOpenFolder?: boolean;
   onMenuAction?: (action: MediaMenuAction) => void;
 }) {
+  const { t } = useI18n();
   const res = resolutionLabel(item.width, item.height);
   const isCompleted = Boolean(item.progress?.completed);
   const progressPct =
@@ -197,7 +199,7 @@ export function MediaCard({
           {isCompleted && (
             <span
               className="absolute bottom-2 left-2 flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/90 text-zinc-950 shadow-sm"
-              title="Watched"
+              title={t("home.watched")}
             >
               <Check className="h-3 w-3 stroke-[3]" />
             </span>
@@ -422,6 +424,7 @@ export function MediaListRow({
   showOpenFolder?: boolean;
   onMenuAction?: (action: MediaMenuAction) => void;
 }) {
+  const { t } = useI18n();
   const res = resolutionLabel(item.width, item.height);
   const isCompleted = Boolean(item.progress?.completed);
   const progressPct =
@@ -460,7 +463,7 @@ export function MediaListRow({
           {isCompleted && (
             <span
               className="absolute bottom-1 left-1 flex h-4 w-4 items-center justify-center rounded-full bg-emerald-500/90 text-zinc-950"
-              title="Watched"
+              title={t("home.watched")}
             >
               <Check className="h-2.5 w-2.5 stroke-[3]" />
             </span>
