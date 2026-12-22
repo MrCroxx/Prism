@@ -168,7 +168,7 @@ export function MediaCard({
         title={rawTooltip}
         className="block"
       >
-        <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-zinc-900 ring-1 ring-white/[0.06] transition duration-200 group-hover:ring-indigo-500/60">
+        <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-zinc-900 shadow-md shadow-black/45 ring-1 ring-white/12 transition duration-200 group-hover:ring-indigo-500/70">
           {imgSrc ? (
             <img
               src={imgSrc}
@@ -317,8 +317,8 @@ export function FolderCard({
         className="block w-full text-left"
       >
         <div className="relative w-full pt-1.5">
-          <div className="mx-3 h-1.5 rounded-t-lg bg-zinc-800/90 ring-1 ring-white/[0.05] transition group-hover:bg-indigo-500/30" />
-          <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-zinc-900 ring-1 ring-white/[0.08] transition duration-200 group-hover:ring-indigo-500/60">
+          <div className="mx-3 h-1.5 rounded-t-lg bg-zinc-800/95 ring-1 ring-white/10 transition group-hover:bg-indigo-500/35" />
+          <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-zinc-900 shadow-md shadow-black/45 ring-1 ring-white/14 transition duration-200 group-hover:ring-indigo-500/70">
             {folder.cover_item_id ? (
               <img
                 src={`/api/v1/items/${encodeURIComponent(folder.cover_item_id)}/thumb`}
@@ -444,7 +444,7 @@ export function MediaListRow({
         title={rawPathLabel}
         className="flex min-w-0 flex-1 items-center gap-3.5"
       >
-        <div className="relative h-12 w-20 shrink-0 overflow-hidden rounded-lg bg-zinc-900 ring-1 ring-white/[0.06]">
+        <div className="relative h-12 w-20 shrink-0 overflow-hidden rounded-lg bg-zinc-900 ring-1 ring-white/12">
           {item.has_thumb ? (
             <img
               src={`/api/v1/items/${encodeURIComponent(item.id)}/thumb`}

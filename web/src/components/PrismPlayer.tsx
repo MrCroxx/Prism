@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import type Hls from "hls.js";
 import {
@@ -46,6 +47,11 @@ import {
   type DrawerTab,
   type LandscapeRotation,
 } from "@/stores/playerStore";
+import {
+  getLocalProgress,
+  resolveResumeSeconds,
+  saveLocalProgress,
+} from "@/utils/watchProgress";
 import { SubtitleOverlay } from "./player/SubtitleOverlay";
 
 interface PrismPlayerProps {
@@ -116,6 +122,55 @@ function getViewportSize(): { width: number; height: number } {
   };
 }
 
+type WebkitFullscreenDocument = Document & {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+};
+
+type WebkitFullscreenElement = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+};
+
+function getNativeFullscreenElement(): Element | null {
+  if (typeof document === "undefined") return null;
+  return (
+    document.fullscreenElement ??
+    (document as WebkitFullscreenDocument).webkitFullscreenElement ??
+    null
+  );
+}
+
+function canRequestContainerFullscreen(el: HTMLElement | null): boolean {
+  if (!el) return false;
+  const wk = el as WebkitFullscreenElement;
+  return (
+    typeof el.requestFullscreen === "function" ||
+    typeof wk.webkitRequestFullscreen === "function"
+  );
+}
+
+async function requestContainerFullscreen(el: HTMLElement): Promise<void> {
+  if (typeof el.requestFullscreen === "function") {
+    await el.requestFullscreen();
+    return;
+  }
+  const wk = el as WebkitFullscreenElement;
+  if (typeof wk.webkitRequestFullscreen === "function") {
+    await wk.webkitRequestFullscreen();
+  }
+}
+
+async function exitContainerFullscreen(): Promise<void> {
+  if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
+    await document.exitFullscreen().catch(() => {});
+    return;
+  }
+  const wkDoc = document as WebkitFullscreenDocument;
+  if (wkDoc.webkitFullscreenElement && typeof wkDoc.webkitExitFullscreen === "function") {
+    await Promise.resolve(wkDoc.webkitExitFullscreen()).catch(() => {});
+  }
+}
+
 /**
  * Safari & Mobile-First Custom Web Player:
  * - Direct Play + CMAF fMP4 HLS via hls.js / ManagedMediaSource + native iOS HLS fallback + auto transcode fallback
@@ -124,15 +179,21 @@ function getViewportSize(): { width: number; height: number } {
  * - Client-side ASS (jassub WASM), Blu-ray PGS (Canvas RLE), SRT/VTT + Dual Subtitles + Delay Offset + Styling
  */
 export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
+  const qc = useQueryClient();
   const navigate = useNavigate();
   const fullscreenRootRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
+  const longPressPillRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+  const hasProgressReadyRef = useRef<boolean>(false);
   const hlsRef = useRef<Hls | null>(null);
   const activeSessionRef = useRef<string | null>(null);
   const hideTimerRef = useRef<number | null>(null);
   const hudTimerRef = useRef<number | null>(null);
+  const waitingTimerRef = useRef<number | null>(null);
+  const suppressWaitingUntilRef = useRef<number>(0);
   const lastSavedRef = useRef<number>(0);
   const playbackReqIdRef = useRef<number>(0);
   const autoFallbackRef = useRef<boolean>(false);
@@ -156,6 +217,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
   const lastTapRef = useRef<{ time: number; x: number } | null>(null);
 
   const [viewport, setViewport] = useState(getViewportSize);
+  const [fsBox, setFsBox] = useState<{ width: number; height: number } | null>(null);
   const [gestureHud, setGestureHud] = useState<GestureHud | null>(null);
   const [hoverTimeSec, setHoverTimeSec] = useState<number | null>(null);
   const [hoverPct, setHoverPct] = useState<number>(0);
@@ -247,29 +309,76 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     };
   }, []);
 
-  // Lock page scroll while in viewport/landscape fullscreen & sync native fullscreen exit
+  // Custom viewport fullscreen lifecycle:
+  // - Pure black backdrop + theme-color so status bar & safe areas blend seamlessly
+  // - Measure the actual `inset: 0` (`100dvh`) root via ResizeObserver so controls are never clipped
+  //   under Safari's toolbar and automatically expand edge-to-edge when toolbar is hidden / in PWA.
   useEffect(() => {
-    if (!viewportFullscreen) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    if (!viewportFullscreen) {
+      setFsBox(null);
+      return;
+    }
+
+    const html = document.documentElement;
+    const themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    const prevThemeColor = themeMeta?.getAttribute("content") ?? null;
+
+    html.classList.add("prism-fullscreen-active");
+    if (themeMeta) themeMeta.setAttribute("content", "#000000");
+
+    const root = fullscreenRootRef.current;
+    const measureRoot = () => {
+      if (!root) return;
+      const rect = root.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setFsBox({ width: Math.round(rect.width), height: Math.round(rect.height) });
+      }
+    };
+    measureRoot();
+
+    const ro =
+      root && typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => measureRoot())
+        : null;
+    if (root && ro) ro.observe(root);
+    window.addEventListener("resize", measureRoot);
+    window.addEventListener("orientationchange", measureRoot);
+    window.visualViewport?.addEventListener("resize", measureRoot);
+
     return () => {
-      document.body.style.overflow = prevOverflow;
+      ro?.disconnect();
+      window.removeEventListener("resize", measureRoot);
+      window.removeEventListener("orientationchange", measureRoot);
+      window.visualViewport?.removeEventListener("resize", measureRoot);
+      html.classList.remove("prism-fullscreen-active");
+      if (themeMeta && prevThemeColor !== null) {
+        themeMeta.setAttribute("content", prevThemeColor);
+      }
     };
   }, [viewportFullscreen]);
 
   useEffect(() => {
     const onFsChange = () => {
-      const isNativeFs = Boolean(document.fullscreenElement);
+      const isNativeFs = Boolean(getNativeFullscreenElement());
       if (isNativeFs) {
         wasNativeFsRef.current = true;
       } else if (wasNativeFsRef.current) {
         wasNativeFsRef.current = false;
         setViewportFullscreen(false);
         setLandscapeRotation(0);
+        try {
+          (screen.orientation as unknown as { unlock?: () => void }).unlock?.();
+        } catch {
+          // optional
+        }
       }
     };
     document.addEventListener("fullscreenchange", onFsChange);
-    return () => document.removeEventListener("fullscreenchange", onFsChange);
+    document.addEventListener("webkitfullscreenchange", onFsChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFsChange);
+      document.removeEventListener("webkitfullscreenchange", onFsChange);
+    };
   }, [setLandscapeRotation, setViewportFullscreen]);
 
   // Configure non-standard mobile inline playback attributes on <video> (Safari / WeChat / QQ / Android WebViews)
@@ -299,30 +408,65 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     }, durationMs);
   }, []);
 
-  const stopCurrentSession = useCallback(() => {
-    if (hlsRef.current) {
-      hlsRef.current.destroy();
-      hlsRef.current = null;
-    }
-    const video = videoRef.current;
-    if (video) {
-      isCleaningVideoRef.current = true;
-      video.pause();
-      video.removeAttribute("src");
-      while (video.firstChild) {
-        video.removeChild(video.firstChild);
+  const stopCurrentSession = useCallback(
+    (opts?: { video?: HTMLVideoElement | null; forUnmount?: boolean }) => {
+      const hls = hlsRef.current;
+      if (hls) {
+        hlsRef.current = null;
+        try {
+          hls.stopLoad();
+          hls.detachMedia();
+        } catch {
+          // ignore
+        }
+        try {
+          hls.destroy();
+        } catch {
+          // ignore
+        }
       }
-      video.load();
-      window.setTimeout(() => {
-        isCleaningVideoRef.current = false;
-      }, 0);
-    }
-    const sid = activeSessionRef.current;
-    if (sid) {
-      activeSessionRef.current = null;
-      void api.stopSession(sid).catch(() => {});
-    }
-  }, []);
+      const video = opts?.video ?? videoRef.current;
+      if (video) {
+        isCleaningVideoRef.current = true;
+        if (opts?.forUnmount) {
+          // Silence immediately so Safari/WebKit never leaks buffered audio frames during teardown
+          video.muted = true;
+        }
+        try {
+          video.pause();
+        } catch {
+          // ignore
+        }
+        try {
+          if ("srcObject" in video && video.srcObject) {
+            video.srcObject = null;
+          }
+        } catch {
+          // ignore
+        }
+        video.removeAttribute("src");
+        while (video.firstChild) {
+          video.removeChild(video.firstChild);
+        }
+        try {
+          video.load();
+        } catch {
+          // ignore
+        }
+        if (!opts?.forUnmount) {
+          window.setTimeout(() => {
+            isCleaningVideoRef.current = false;
+          }, 0);
+        }
+      }
+      const sid = activeSessionRef.current;
+      if (sid) {
+        activeSessionRef.current = null;
+        void api.stopSession(sid).catch(() => {});
+      }
+    },
+    []
+  );
 
   const scheduleHideControls = useCallback(() => {
     if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
@@ -338,23 +482,80 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     }, 3200);
   }, [setControlsVisible]);
 
+  const clearWaitingSpinner = useCallback(() => {
+    if (waitingTimerRef.current) {
+      window.clearTimeout(waitingTimerRef.current);
+      waitingTimerRef.current = null;
+    }
+    setBuffering(false);
+  }, [setBuffering]);
+
+  const setLongPressUi = useCallback((active: boolean) => {
+    const pill = longPressPillRef.current;
+    if (pill) {
+      pill.dataset.active = active ? "true" : "false";
+    }
+  }, []);
+
   const persistProgress = useCallback(
-    (force = false) => {
-      const video = videoRef.current;
-      if (!video || !Number.isFinite(video.currentTime)) return;
-      const now = Date.now();
-      if (!force && now - lastSavedRef.current < 8000) return;
-      lastSavedRef.current = now;
+    (force = false, videoOverride?: HTMLVideoElement | null, overrideAbsSec?: number) => {
+      const video = videoOverride ?? videoRef.current;
       const st = usePlayerStore.getState();
-      const absSec =
-        st.plan?.play_method === "direct_play"
-          ? video.currentTime
-          : (st.plan?.start_offset_secs ?? 0) + video.currentTime;
+
+      let absSec: number;
+      if (overrideAbsSec !== undefined && Number.isFinite(overrideAbsSec)) {
+        absSec = Math.max(0, overrideAbsSec);
+      } else {
+        if (!video || !Number.isFinite(video.currentTime)) return;
+        // Never overwrite saved progress before playback plan attaches or initial resume seek completes
+        if (!st.plan || pendingResumeSecRef.current > 0) return;
+        absSec =
+          st.plan.play_method === "direct_play"
+            ? video.currentTime
+            : (st.plan.start_offset_secs ?? 0) + video.currentTime;
+        // Opening a previously watched video and leaving before pressing Play must not wipe progress to 0
+        if (!hasProgressReadyRef.current && absSec < 1) return;
+      }
+
+      const now = Date.now();
+      if (!force && now - lastSavedRef.current < 5000) return;
+      lastSavedRef.current = now;
+
       const durMs = Math.round(
-        item.duration_ms ?? (Number.isFinite(video.duration) ? video.duration * 1000 : 0)
+        item.duration_ms ??
+          (video && Number.isFinite(video.duration) ? video.duration * 1000 : 0)
       );
-      const posMs = Math.round(absSec * 1000);
+      const posMs = Math.max(0, Math.round(absSec * 1000));
       const completed = durMs > 0 && posMs / durMs >= 0.94;
+      const updatedAtIso = new Date(now).toISOString();
+
+      // Persist synchronously to localStorage & React Query cache so immediate Back/Forward
+      // or re-entry ALWAYS resumes from the exact last timestamp without waiting for network.
+      saveLocalProgress(item.id, {
+        position_ms: posMs,
+        duration_ms: durMs,
+        completed,
+      });
+
+      qc.setQueryData<MediaItemDetail>(["item", item.id], (prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          summary: {
+            ...prev.summary,
+            progress: {
+              position_ms: posMs,
+              duration_ms: durMs,
+              completed,
+              subtitle_offset_ms: st.subtitleOffsetMs,
+              preferred_audio_track: st.selectedAudioIndex,
+              preferred_sub_id: st.primarySubId,
+              updated_at: updatedAtIso,
+            },
+          },
+        };
+      });
+
       void api
         .saveProgress(item.id, {
           position_ms: posMs,
@@ -364,13 +565,57 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
           preferred_audio_track: st.selectedAudioIndex,
           preferred_sub_id: st.primarySubId,
         })
+        .then(() => {
+          if (force) {
+            void qc.invalidateQueries({ queryKey: ["continue-watching"] });
+            void qc.invalidateQueries({ queryKey: ["browse"] });
+          }
+        })
         .catch(() => {});
     },
-    [item.duration_ms, item.id]
+    [item.duration_ms, item.id, qc]
   );
+
+  const persistProgressRef = useRef(persistProgress);
+  persistProgressRef.current = persistProgress;
+
+  // Stable ref callback (`[]` deps so React only invokes it on mount & real DOM unmount):
+  // React 18/19 sets `videoRef.current = null` BEFORE passive useEffect cleanups run, so tearing
+  // down synchronously on detach guarantees paused/muted/cleared `<video>` on Back/Forward navigation.
+  const bindVideoRef = useCallback(
+    (el: HTMLVideoElement | null) => {
+      const prev = videoRef.current;
+      if (!el && prev) {
+        isMountedRef.current = false;
+        playbackReqIdRef.current += 1;
+        wantPlayOnReadyRef.current = false;
+        persistProgressRef.current(true, prev);
+        stopCurrentSession({ video: prev, forUnmount: true });
+      }
+      if (el) {
+        isMountedRef.current = true;
+      }
+      videoRef.current = el;
+    },
+    [stopCurrentSession]
+  );
+
+  // Also halt playback on Safari/mobile bfcache `pagehide` so background audio never leaks
+  useEffect(() => {
+    const onPageHide = () => {
+      const v = videoRef.current;
+      if (v) {
+        persistProgress(true, v);
+        stopCurrentSession({ video: v, forUnmount: true });
+      }
+    };
+    window.addEventListener("pagehide", onPageHide);
+    return () => window.removeEventListener("pagehide", onPageHide);
+  }, [persistProgress, stopCurrentSession]);
 
   const attemptVideoPlay = useCallback(
     (video: HTMLVideoElement, reportError: boolean) => {
+      if (!isMountedRef.current || !video.isConnected) return;
       const p = video.play();
       if (!p) return;
       void p.catch((err: unknown) => {
@@ -425,7 +670,11 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
 
       try {
         const resp: PlaybackPlanResponse = await api.planPlayback(item.id, caps);
-        if (reqId !== playbackReqIdRef.current) {
+        if (
+          !isMountedRef.current ||
+          !video.isConnected ||
+          reqId !== playbackReqIdRef.current
+        ) {
           if (resp.session_id) void api.stopSession(resp.session_id).catch(() => {});
           return;
         }
@@ -436,6 +685,9 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
         if (resp.play_method === "direct_play") {
           const targetStart = opts.startSec ?? 0;
           pendingResumeSecRef.current = targetStart;
+          if (targetStart > 0) {
+            setTime(targetStart, totalDurationSec, 0);
+          }
           video.src = resp.stream_url;
           video.load();
           if (targetStart > 0) {
@@ -465,7 +717,13 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
         if (!opts.preferNativeHls) {
           // Dynamically load hls.js (~500KB) ONLY when actually streaming HLS (Direct Play skips it!)
           const { default: HlsCtor } = await import("hls.js");
-          if (reqId !== playbackReqIdRef.current) return;
+          if (
+            !isMountedRef.current ||
+            !video.isConnected ||
+            reqId !== playbackReqIdRef.current
+          ) {
+            return;
+          }
 
           if (HlsCtor.isSupported()) {
             const mobile = isIos || isTouch;
@@ -478,8 +736,8 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
               lowLatencyMode: false,
               startPosition: 0,
               backBufferLength: 30,
-              maxBufferLength: mobile ? 20 : 30,
-              maxMaxBufferLength: mobile ? 40 : 60,
+              maxBufferLength: mobile ? 30 : 45,
+              maxMaxBufferLength: mobile ? 60 : 90,
               xhrSetup: (xhr) => {
                 xhr.withCredentials = true;
               },
@@ -581,6 +839,9 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
 
   // Initial load: restore user preferences, smart-select subtitle, start playback, load trickplay
   useEffect(() => {
+    const capturedVideo = videoRef.current;
+    isMountedRef.current = true;
+    hasProgressReadyRef.current = false;
     resetForNewItem();
     autoFallbackRef.current = false;
 
@@ -609,10 +870,11 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       if (smartSub) setPrimarySubId(smartSub.id);
     }
 
-    const resumeSec =
-      item.progress && !item.progress.completed && item.progress.position_ms > 5000
-        ? item.progress.position_ms / 1000
-        : 0;
+    const resumeSec = resolveResumeSeconds(
+      item.progress,
+      getLocalProgress(item.id),
+      item.duration_ms
+    );
 
     void startPlayback({
       startSec: resumeSec,
@@ -630,11 +892,15 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
 
     return () => {
       window.clearTimeout(trickplayTimer);
+      isMountedRef.current = false;
       playbackReqIdRef.current += 1;
+      wantPlayOnReadyRef.current = false;
       if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
       if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
-      persistProgress(true);
-      stopCurrentSession();
+      if (waitingTimerRef.current) window.clearTimeout(waitingTimerRef.current);
+      const targetVideo = videoRef.current ?? capturedVideo;
+      persistProgress(true, targetVideo);
+      stopCurrentSession({ video: targetVideo, forUnmount: true });
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item.id]);
@@ -661,6 +927,18 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     navigator.mediaSession.setActionHandler("seekforward", () =>
       seekToAbsolute(absoluteTimeSec + 10)
     );
+    return () => {
+      try {
+        navigator.mediaSession.playbackState = "none";
+        navigator.mediaSession.metadata = null;
+        navigator.mediaSession.setActionHandler("play", null);
+        navigator.mediaSession.setActionHandler("pause", null);
+        navigator.mediaSession.setActionHandler("seekbackward", null);
+        navigator.mediaSession.setActionHandler("seekforward", null);
+      } catch {
+        // ignore
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item.id, item.display_title]);
 
@@ -669,10 +947,12 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       const video = videoRef.current;
       if (!video) return;
       const clamped = Math.max(0, Math.min(totalDurationSec || Infinity, targetSec));
+      hasProgressReadyRef.current = true;
 
       if (!plan || plan.play_method === "direct_play") {
         pendingResumeSecRef.current = 0;
         video.currentTime = clamped;
+        persistProgress(true, video, clamped);
         return;
       }
 
@@ -684,11 +964,13 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
 
       if (relTarget >= 0 && relTarget <= hlsAvailableEnd) {
         video.currentTime = relTarget;
+        persistProgress(true, video, clamped);
       } else {
+        persistProgress(true, video, clamped);
         void startPlayback({ startSec: clamped, autoplay: !video.paused });
       }
     },
-    [plan, startPlayback, totalDurationSec]
+    [persistProgress, plan, startPlayback, totalDurationSec]
   );
 
   const togglePlay = useCallback(() => {
@@ -718,8 +1000,8 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
   }, [item.height, item.width]);
 
   const exitFullscreen = useCallback(async () => {
-    if (document.fullscreenElement) {
-      await document.exitFullscreen().catch(() => {});
+    if (getNativeFullscreenElement()) {
+      await exitContainerFullscreen();
     }
     try {
       (screen.orientation as unknown as { unlock?: () => void }).unlock?.();
@@ -736,31 +1018,37 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       const root = fullscreenRootRef.current;
       const wantLandscape = forceRotateLandscape || isLandscapeVideo();
 
-      setViewportFullscreen(true);
-      if (isPortraitViewport && wantLandscape) {
-        setLandscapeRotation(90);
-      } else {
-        setLandscapeRotation(0);
-      }
-
-      // Never call video.webkitEnterFullscreen() so Safari never takes over player & subtitle canvases
-      if (root && typeof root.requestFullscreen === "function") {
+      // NEVER call video.webkitEnterFullscreen() so iOS never hijacks playback with its
+      // portrait-locked native AVPlayerViewController and always preserves our custom UI,
+      // forced landscape rotation, gestures, and ASS/PGS/dual subtitles.
+      if (root && canRequestContainerFullscreen(root)) {
         try {
-          await root.requestFullscreen();
+          await requestContainerFullscreen(root);
           wasNativeFsRef.current = true;
+          setViewportFullscreen(true);
+          let lockedLandscape = false;
           if (wantLandscape) {
             try {
               await (
                 screen.orientation as unknown as { lock?: (o: string) => Promise<void> }
               ).lock?.("landscape");
+              lockedLandscape = true;
             } catch {
-              // Portrait-locked phone: CSS landscapeRotation (90deg) handles landscape cleanly!
+              // Portrait-locked phone: CSS 90deg landscape rotation handles it cleanly
             }
           }
+          const stillPortrait = window.innerHeight > window.innerWidth;
+          setLandscapeRotation(!lockedLandscape && stillPortrait && wantLandscape ? 90 : 0);
+          scheduleHideControls();
+          return;
         } catch {
-          // iPhone Safari / PWA: fixed viewport fullscreen + CSS 90deg landscape rotation is already active
+          // Fall through to full-bleed custom viewport fullscreen
         }
       }
+
+      // iPhone Safari / PWA: full-bleed custom `100lvh` viewport fullscreen + CSS 90deg landscape rotation
+      setViewportFullscreen(true);
+      setLandscapeRotation(isPortraitViewport && wantLandscape ? 90 : 0);
       scheduleHideControls();
     },
     [
@@ -773,7 +1061,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
   );
 
   const toggleFullscreen = useCallback(async () => {
-    if (viewportFullscreen || document.fullscreenElement) {
+    if (viewportFullscreen || getNativeFullscreenElement()) {
       await exitFullscreen();
     } else {
       await enterFullscreen(false);
@@ -873,12 +1161,22 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     const prevRate = videoRef.current?.playbackRate ?? playbackRate;
 
     const longPressTimer = window.setTimeout(() => {
-      if (touchStartRef.current && touchStartRef.current.mode === "none") {
+      const v = videoRef.current;
+      if (
+        touchStartRef.current &&
+        touchStartRef.current.mode === "none" &&
+        v &&
+        !v.paused &&
+        !v.ended
+      ) {
         touchStartRef.current.mode = "longpress";
-        if (videoRef.current) videoRef.current.playbackRate = 2.0;
-        setGestureHud({ label: "2.0x", sublabel: "松开恢复" });
+        // Suppress transient audio-clock resync `waiting` ticks and update a pre-mounted GPU pill
+        // directly (zero React re-render, zero backdrop-blur video overlay demotion!)
+        suppressWaitingUntilRef.current = Date.now() + 500;
+        v.playbackRate = 2.0;
+        setLongPressUi(true);
       }
-    }, 380);
+    }, 280);
 
     pendingGestureSeekRef.current = null;
     touchStartRef.current = {
@@ -960,8 +1258,9 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     }
 
     if (ts.mode === "longpress") {
+      suppressWaitingUntilRef.current = Date.now() + 400;
       if (videoRef.current) videoRef.current.playbackRate = ts.prevRate;
-      setGestureHud(null);
+      setLongPressUi(false);
       return;
     }
 
@@ -1075,6 +1374,8 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
   const saveStylePrefs = (patch: Partial<typeof subtitleStyle>) => {
     setSubtitleStyle(patch);
     const merged = { ...usePlayerStore.getState().subtitleStyle, ...patch };
+    const existingPrefs = qc.getQueryData<Record<string, unknown>>(["preferences"]) ?? {};
+    qc.setQueryData(["preferences"], { ...existingPrefs, subtitleStyle: merged });
     void api.setPreferences({ subtitleStyle: merged }).catch(() => {});
   };
 
@@ -1094,19 +1395,26 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
           ? `Transcode (${plan.decision.hw_backend.toUpperCase()})`
           : "Loading";
 
-  // Rotated stage geometry when portrait-locked landscape mode is active
-  const stageStyle: CSSProperties | undefined =
+  // Rotated stage geometry: measures full-bleed `100lvh` root so video & controls cover edge-to-edge
+  const rotatedWidth = fsBox?.height ?? viewport.height;
+  const rotatedHeight = fsBox?.width ?? viewport.width;
+  const stageStyle: CSSProperties =
     effectiveRotation !== 0
       ? {
-          position: "fixed",
+          position: "absolute",
           top: "50%",
           left: "50%",
-          width: `${viewport.height}px`,
-          height: `${viewport.width}px`,
+          width: `${rotatedWidth}px`,
+          height: `${rotatedHeight}px`,
           transform: `translate(-50%, -50%) rotate(${effectiveRotation}deg)`,
           transformOrigin: "center center",
+          WebkitTouchCallout: "none",
+          WebkitUserSelect: "none",
         }
-      : undefined;
+      : {
+          WebkitTouchCallout: "none",
+          WebkitUserSelect: "none",
+        };
 
   // Safe-area padding mapped to visual edges so notch / Dynamic Island / Home Indicator never overlap buttons
   const topBarSafeStyle: CSSProperties | undefined =
@@ -1192,10 +1500,10 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                   autoplay: playing,
                 });
               }}
-              className={`flex w-full items-center justify-between rounded-xl px-3.5 py-2.5 text-left text-xs transition ${
+              className={`flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-left text-xs transition ${
                 qualityId === q.id
-                  ? "bg-indigo-500/30 font-medium text-indigo-100 ring-1 ring-indigo-400/60"
-                  : "bg-white/8 text-zinc-200 hover:bg-white/15"
+                  ? "border-indigo-400/70 bg-indigo-500/30 font-medium text-indigo-100"
+                  : "border-white/10 bg-white/8 text-zinc-200 hover:border-white/20 hover:bg-white/15"
               }`}
             >
               <span>{q.label}</span>
@@ -1223,10 +1531,10 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                     autoplay: playing,
                   });
                 }}
-                className={`flex w-full items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-left text-xs transition ${
+                className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left text-xs transition ${
                   active
-                    ? "bg-indigo-500/30 font-medium text-indigo-100 ring-1 ring-indigo-400/60"
-                    : "bg-white/8 text-zinc-200 hover:bg-white/15"
+                    ? "border-indigo-400/70 bg-indigo-500/30 font-medium text-indigo-100"
+                    : "border-white/10 bg-white/8 text-zinc-200 hover:border-white/20 hover:bg-white/15"
                 }`}
               >
                 <span className="truncate">{a.title || a.language || `Track #${a.index}`}</span>
@@ -1249,7 +1557,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                 seekToAbsolute(ch.start_ms / 1000);
                 setActiveDrawer(null);
               }}
-              className="flex w-full items-center justify-between gap-2 rounded-xl bg-white/8 px-3.5 py-2.5 text-left text-xs text-zinc-200 hover:bg-white/15"
+              className="flex w-full items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/8 px-3.5 py-2.5 text-left text-xs text-zinc-200 hover:border-white/20 hover:bg-white/15"
             >
               <span className="truncate">{ch.title || `Chapter ${ch.index + 1}`}</span>
               <span className="shrink-0 tabular-nums text-zinc-400">
@@ -1444,13 +1752,14 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
         ref={fullscreenRootRef}
         className={
           viewportFullscreen
-            ? "fixed inset-0 z-50 overflow-hidden bg-black select-none"
-            : "relative -mx-4 aspect-video w-[calc(100%+2rem)] overflow-hidden bg-black shadow-2xl select-none sm:mx-0 sm:w-full sm:rounded-2xl sm:border sm:border-zinc-800"
+            ? "prism-fullscreen-root select-none"
+            : "relative -mx-4 aspect-video w-[calc(100%+2rem)] overflow-hidden bg-black shadow-2xl shadow-black/75 select-none sm:mx-0 sm:w-full sm:rounded-2xl sm:border sm:border-zinc-700/85 sm:ring-1 sm:ring-white/10"
         }
       >
         <div
           ref={stageRef}
           style={stageStyle}
+          onContextMenu={(e) => e.preventDefault()}
           onMouseMove={() => {
             if (Date.now() - lastTouchTimeRef.current > 500) {
               scheduleHideControls();
@@ -1465,7 +1774,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
           }`}
         >
           <video
-            ref={videoRef}
+            ref={bindVideoRef}
             playsInline
             controls={false}
             preload="metadata"
@@ -1480,18 +1789,33 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
             }}
             onLoadedMetadata={(e) => {
               const v = e.currentTarget;
-              if (Number.isFinite(v.duration) && v.duration > 0) {
-                setTime(v.currentTime, v.duration, 0);
+              const pending = pendingResumeSecRef.current;
+              if (pending > 0 && v.currentTime < 1.5) {
+                try {
+                  v.currentTime = pending;
+                } catch {
+                  // iOS may defer seek until play()
+                }
               }
-              if (v.paused) setBuffering(false);
+              if (Number.isFinite(v.duration) && v.duration > 0) {
+                setTime(Math.max(v.currentTime, pending), v.duration, 0);
+              }
+              if (v.paused) clearWaitingSpinner();
             }}
-            onLoadedData={() => setBuffering(false)}
-            onCanPlay={() => setBuffering(false)}
+            onLoadedData={() => clearWaitingSpinner()}
+            onCanPlay={() => clearWaitingSpinner()}
             onTimeUpdate={(e) => {
               const v = e.currentTarget;
+              if (!v.paused && pendingResumeSecRef.current === 0 && v.currentTime > 0.2) {
+                hasProgressReadyRef.current = true;
+              }
               const bufEnd =
                 v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) : 0;
-              setTime(v.currentTime, v.duration || totalDurationSec, bufEnd);
+              const displayPos =
+                pendingResumeSecRef.current > 0 && v.currentTime < 1.5
+                  ? pendingResumeSecRef.current
+                  : v.currentTime;
+              setTime(displayPos, v.duration || totalDurationSec, bufEnd);
               persistProgress(false);
             }}
             onPlay={() => {
@@ -1500,7 +1824,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
             onPlaying={(e) => {
               const v = e.currentTarget;
               // Re-apply initial resume offset if iOS Safari ignored pre-play seek
-              if (pendingResumeSecRef.current > 2 && v.currentTime < 1.5) {
+              if (pendingResumeSecRef.current > 1 && v.currentTime < 1.5) {
                 const target = pendingResumeSecRef.current;
                 pendingResumeSecRef.current = 0;
                 try {
@@ -1511,18 +1835,27 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
               } else {
                 pendingResumeSecRef.current = 0;
               }
+              hasProgressReadyRef.current = true;
               setPlaying(true);
-              setBuffering(false);
+              clearWaitingSpinner();
             }}
             onPause={() => {
               setPlaying(false);
-              setBuffering(false);
+              clearWaitingSpinner();
               persistProgress(true);
             }}
             onWaiting={() => {
-              if (videoRef.current && !videoRef.current.paused) {
-                setBuffering(true);
-              }
+              if (!videoRef.current || videoRef.current.paused) return;
+              if (waitingTimerRef.current) return;
+              const now = Date.now();
+              const delayMs = Math.max(260, suppressWaitingUntilRef.current - now);
+              waitingTimerRef.current = window.setTimeout(() => {
+                waitingTimerRef.current = null;
+                const v = videoRef.current;
+                if (v && !v.paused && v.readyState < 3) {
+                  setBuffering(true);
+                }
+              }, delayMs);
             }}
             onError={(e) => {
               if (isCleaningVideoRef.current) return;
@@ -1574,11 +1907,11 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
             </div>
           )}
 
-          {/* Center Play / Pause button (easy mobile tap target when paused or controls shown) */}
-          {!locked && !activeDrawer && !buffering && !errorMessage && !gestureHud && (
+          {/* Center Play / Pause button (kept mounted to avoid DOM churn on gesture HUD) */}
+          {!locked && !activeDrawer && !buffering && !errorMessage && (
             <div
               className={`pointer-events-none absolute inset-0 z-20 flex items-center justify-center transition-opacity duration-200 ${
-                !playing || controlsVisible ? "opacity-100" : "opacity-0"
+                !gestureHud && (!playing || controlsVisible) ? "opacity-100" : "opacity-0"
               }`}
             >
               <button
@@ -1589,8 +1922,10 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                   togglePlay();
                 }}
                 aria-label={playing ? "Pause" : "Play"}
-                className={`flex h-14 w-14 items-center justify-center rounded-full border border-white/20 bg-black/55 text-white shadow-xl backdrop-blur-sm transition active:scale-95 hover:bg-black/75 ${
-                  !playing || controlsVisible ? "pointer-events-auto" : "pointer-events-none"
+                className={`flex h-14 w-14 items-center justify-center rounded-full border border-white/30 bg-zinc-900/88 text-white shadow-[0_8px_32px_rgba(0,0,0,0.8)] ring-1 ring-black/50 transition active:scale-95 hover:bg-zinc-800/95 ${
+                  !gestureHud && (!playing || controlsVisible)
+                    ? "pointer-events-auto"
+                    : "pointer-events-none"
                 }`}
               >
                 {playing ? (
@@ -1602,10 +1937,22 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
             </div>
           )}
 
-          {/* Center Gesture HUD (with Trickplay Sprite Preview when scrubbing) */}
+          {/* Pre-mounted GPU-promoted 2.0x Long-Press Pill (toggled via ref: zero React re-render & zero backdrop-blur) */}
+          <div
+            ref={longPressPillRef}
+            data-active="false"
+            className="pointer-events-none absolute left-1/2 top-4 z-30 -translate-x-1/2 -translate-y-1 opacity-0 transition-[opacity,transform] duration-150 will-change-[opacity,transform] data-[active=true]:translate-y-0 data-[active=true]:opacity-100"
+          >
+            <div className="flex items-center gap-1.5 rounded-full border border-white/20 bg-zinc-900/92 px-3.5 py-1 text-xs font-semibold tabular-nums text-white shadow-xl shadow-black/75">
+              <span className="text-indigo-300">2.0x</span>
+              <span className="font-normal text-zinc-300">倍速播放中</span>
+            </div>
+          </div>
+
+          {/* Center Gesture HUD (no backdrop-blur so hardware video overlay never stalls during seek/brightness) */}
           {gestureHud && (
             <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
-              <div className="flex flex-col items-center gap-2 rounded-2xl border border-white/15 bg-black/80 px-5 py-3 text-white shadow-2xl backdrop-blur">
+              <div className="flex flex-col items-center gap-2 rounded-2xl border border-white/20 bg-zinc-900/94 px-5 py-3 text-white shadow-2xl shadow-black/80 ring-1 ring-black/40">
                 {gestureHud.previewSec !== undefined && trickplay && (
                   <TrickplayPreview manifest={trickplay} timeSec={gestureHud.previewSec} />
                 )}
@@ -1621,7 +1968,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
           {showStats && plan && (
             <div
               data-player-control="true"
-              className="pointer-events-auto absolute left-4 top-14 z-30 w-68 max-w-[85%] rounded-xl border border-white/15 bg-black/85 p-3 text-[11px] text-zinc-200 backdrop-blur"
+              className="pointer-events-auto absolute left-4 top-16 z-30 w-68 max-w-[85%] rounded-xl border border-white/20 bg-zinc-900/94 p-3 text-[11px] text-zinc-200 shadow-2xl shadow-black/80 backdrop-blur-md"
             >
               <div className="mb-1.5 flex items-center justify-between font-semibold text-white">
                 <span>Stats for Nerds</span>
@@ -1665,7 +2012,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
           {errorMessage && (
             <div
               data-player-control="true"
-              className="absolute inset-x-4 top-14 z-30 flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-zinc-950/92 px-3.5 py-2.5 text-xs text-amber-200 backdrop-blur"
+              className="absolute inset-x-4 top-16 z-30 flex items-center justify-between gap-3 rounded-xl border border-amber-500/45 bg-zinc-900/95 px-3.5 py-2.5 text-xs text-amber-200 shadow-xl shadow-black/70 backdrop-blur-md"
             >
               <span className="min-w-0 flex-1">{errorMessage}</span>
               <button
@@ -1707,7 +2054,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                   setLocked(false);
                 }}
                 aria-label="Unlock screen"
-                className="flex h-10 w-10 items-center justify-center rounded-full border border-white/20 bg-black/75 text-white backdrop-blur hover:bg-black/90"
+                className="flex h-10 w-10 items-center justify-center rounded-full border border-white/25 bg-zinc-900/90 text-white shadow-xl shadow-black/75 backdrop-blur-md hover:bg-zinc-800"
               >
                 <Unlock className="h-4 w-4" />
               </button>
@@ -1717,7 +2064,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
           {/* Main Custom Controls Chrome */}
           {!locked && (
             <div
-              className={`pointer-events-none absolute inset-0 z-20 flex flex-col justify-between bg-gradient-to-t from-black/85 via-transparent to-black/65 transition-opacity duration-200 ${
+              className={`pointer-events-none absolute inset-0 z-20 flex flex-col justify-between transition-opacity duration-200 ${
                 chromeVisible ? "opacity-100" : "opacity-0"
               }`}
             >
@@ -1725,7 +2072,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
               <div
                 data-player-control="true"
                 style={topBarSafeStyle}
-                className={`flex items-center justify-between gap-2 px-3 py-2.5 sm:px-4 sm:py-3 ${
+                className={`flex items-center justify-between gap-2 border-b border-white/15 bg-zinc-950/82 px-3 py-2.5 shadow-[0_6px_24px_rgba(0,0,0,0.55)] backdrop-blur-md sm:px-4 sm:py-3 ${
                   chromeVisible ? "pointer-events-auto" : "pointer-events-none"
                 }`}
               >
@@ -1748,11 +2095,11 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                       {item.display_title}
                     </div>
                     <div className="flex items-center gap-1.5 text-[10px] text-zinc-300">
-                      <span className="rounded bg-indigo-500/30 px-1.5 py-0.5 font-medium text-indigo-200">
+                      <span className="rounded border border-indigo-400/35 bg-indigo-500/25 px-1.5 py-0.5 font-medium text-indigo-100">
                         {playMethodBadge}
                       </span>
                       {item.hdr_format && (
-                        <span className="rounded bg-amber-500/25 px-1.5 py-0.5 text-amber-200">
+                        <span className="rounded border border-amber-400/35 bg-amber-500/25 px-1.5 py-0.5 text-amber-100">
                           {item.hdr_format}
                         </span>
                       )}
@@ -1771,7 +2118,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                       }}
                       className={`flex h-8 w-8 items-center justify-center rounded-lg hover:bg-white/15 ${
                         effectiveRotation !== 0
-                          ? "bg-indigo-500/30 text-indigo-200"
+                          ? "bg-indigo-500/30 text-indigo-200 ring-1 ring-indigo-400/40"
                           : "text-zinc-200"
                       }`}
                       aria-label={effectiveRotation !== 0 ? "Flip landscape" : "Landscape mode"}
@@ -1819,7 +2166,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
               <div
                 data-player-control="true"
                 style={bottomBarSafeStyle}
-                className={`flex flex-col gap-1 px-3 pb-2.5 sm:gap-1.5 sm:px-4 sm:pb-3 ${
+                className={`flex flex-col gap-1 border-t border-white/15 bg-zinc-950/86 px-3 pb-2.5 pt-1 shadow-[0_-8px_28px_rgba(0,0,0,0.65)] backdrop-blur-md sm:gap-1.5 sm:px-4 sm:pb-3 ${
                   chromeVisible ? "pointer-events-auto" : "pointer-events-none"
                 }`}
               >
@@ -1848,18 +2195,18 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                     </div>
                   )}
 
-                  <div className="relative h-1.5 w-full rounded-full bg-white/25 transition-all group-hover:h-2">
+                  <div className="relative h-1.5 w-full rounded-full bg-white/25 ring-1 ring-white/10 transition-all group-hover:h-2">
                     <div
-                      className="absolute inset-y-0 left-0 rounded-full bg-white/35"
+                      className="absolute inset-y-0 left-0 rounded-full bg-white/45"
                       style={{ width: `${bufferedPct}%` }}
                     />
                     <div
-                      className="absolute inset-y-0 left-0 rounded-full bg-indigo-500"
+                      className="absolute inset-y-0 left-0 rounded-full bg-indigo-400"
                       style={{ width: `${progressPct}%` }}
                     />
                     {/* Scrub thumb indicator */}
                     <div
-                      className="pointer-events-none absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-md ring-2 ring-indigo-500/80"
+                      className="pointer-events-none absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-md shadow-black/70 ring-2 ring-indigo-400"
                       style={{ left: `${progressPct}%` }}
                     />
                     {/* Chapter tick marks */}
@@ -1955,7 +2302,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                         v.playbackRate = next;
                         setPlaybackRate(next);
                       }}
-                      className="flex h-8 items-center gap-0.5 rounded-lg px-1.5 text-[11px] font-semibold tabular-nums hover:bg-white/15 sm:px-2 sm:text-xs"
+                      className="flex h-8 items-center gap-0.5 rounded-lg bg-white/8 px-1.5 text-[11px] font-semibold tabular-nums ring-1 ring-white/12 hover:bg-white/18 sm:px-2 sm:text-xs"
                       title="倍速"
                     >
                       <Gauge className="hidden h-3.5 w-3.5 sm:inline" />
@@ -2048,7 +2395,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                       )}
                     </button>
 
-                    {/* Fullscreen (auto landscape on portrait mobile!) */}
+                    {/* Fullscreen (auto landscape on portrait mobile, never delegates to iOS native player) */}
                     <button
                       type="button"
                       onClick={(e) => {
@@ -2070,7 +2417,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
             </div>
           )}
 
-          {/* Bilibili-Style Right-Aligned Full-Height Gradient Overlay (Fullscreen / Landscape / Desktop) */}
+          {/* Right-Aligned Elevated Drawer Overlay (Fullscreen / Landscape / Desktop) */}
           {activeDrawer && !useMobileBottomSheet && (
             <div
               data-player-control="true"
@@ -2078,7 +2425,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
               onTouchStart={(e) => e.stopPropagation()}
               onTouchMove={(e) => e.stopPropagation()}
               onTouchEnd={(e) => e.stopPropagation()}
-              className="absolute inset-0 z-30 flex justify-end"
+              className="absolute inset-0 z-30 flex justify-end bg-black/45"
             >
               <div
                 onClick={(e) => e.stopPropagation()}
@@ -2103,9 +2450,9 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                           }
                         : undefined
                 }
-                className="flex h-full w-[62%] min-w-[270px] max-w-[400px] flex-col bg-gradient-to-l from-black/95 via-black/88 via-75% to-transparent pl-8 text-xs text-zinc-100"
+                className="flex h-full w-[62%] min-w-[270px] max-w-[400px] flex-col border-l border-white/18 bg-zinc-900/95 text-xs text-zinc-100 shadow-[-16px_0_40px_rgba(0,0,0,0.8)] backdrop-blur-xl"
               >
-                <div className="flex items-center justify-between px-4 py-3">
+                <div className="flex items-center justify-between border-b border-white/12 px-4 py-3">
                   <span className="text-sm font-semibold text-white">{drawerTitle}</span>
                   <button
                     type="button"
@@ -2126,14 +2473,17 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       {/* Inline Portrait Mobile Panel (single-scroll, no native pickers) */}
       {activeDrawer && useMobileBottomSheet && (
         <div
-          className="fixed inset-0 z-50 flex flex-col justify-end bg-gradient-to-t from-black/90 via-black/40 to-transparent"
+          className="fixed inset-0 z-50 flex flex-col justify-end bg-black/65 backdrop-blur-[2px]"
           onClick={() => setActiveDrawer(null)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex max-h-[64dvh] w-full flex-col overflow-hidden rounded-t-2xl bg-zinc-950/96 text-xs text-zinc-100 shadow-2xl backdrop-blur-md safe-bottom"
+            className="flex max-h-[64dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-white/20 bg-zinc-900/98 text-xs text-zinc-100 shadow-[0_-12px_40px_rgba(0,0,0,0.85)] backdrop-blur-xl safe-bottom"
           >
-            <div className="flex items-center justify-between px-4 py-3">
+            <div className="flex justify-center pt-2">
+              <div className="h-1 w-10 rounded-full bg-white/25" />
+            </div>
+            <div className="flex items-center justify-between border-b border-white/12 px-4 py-2.5">
               <span className="text-sm font-semibold text-white">{drawerTitle}</span>
               <button
                 type="button"

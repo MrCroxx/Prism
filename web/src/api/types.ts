@@ -308,6 +308,7 @@ export interface MediaGroup {
   id: string;
   name: string;
   description: string | null;
+  hide_from_continue_watching: boolean;
   item_count: number;
   cover_item_id: string | null;
   created_at: string;

@@ -12,9 +12,9 @@ use prism_core::models::{
 };
 use prism_core::PrismError;
 use prism_media::{
-    decide_playback, ensure_extracted_fonts, ensure_extracted_subtitle, ensure_trickplay,
-    find_system_cjk_font, trickplay_sprite_path, ClientCapabilities, PlayMethod, PlaybackDecision,
-    TrickplayManifest,
+    convert_subtitle_to_webvtt, decide_playback, ensure_extracted_fonts,
+    ensure_extracted_subtitle, ensure_trickplay, find_system_cjk_font, trickplay_sprite_path,
+    ClientCapabilities, PlayMethod, PlaybackDecision, TrickplayManifest,
 };
 use prism_metadata::providers::{search_bangumi, search_tmdb, ProviderConfig};
 use serde::{Deserialize, Serialize};
@@ -200,10 +200,17 @@ async fn stop_session(
 
 // ---------------- Subtitles & Fonts ----------------
 
+#[derive(Deserialize, Default)]
+struct SubtitleQuery {
+    format: Option<String>,
+    offset_ms: Option<i64>,
+}
+
 async fn get_subtitle_content(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
     Path(sub_id): Path<String>,
+    Query(query): Query<SubtitleQuery>,
 ) -> ApiResult<Response> {
     let (source_path, track, file_path) = state.db.get_subtitle_for_user(&user, &sub_id).await?;
 
@@ -236,6 +243,31 @@ async fn get_subtitle_content(
     let bytes = tokio::fs::read(&target_path)
         .await
         .map_err(|_| ApiError(PrismError::NotFound("subtitle file unavailable".to_string())))?;
+
+    let want_vtt = query
+        .format
+        .as_deref()
+        .map(|f| f.eq_ignore_ascii_case("vtt"))
+        .unwrap_or(false);
+    let is_bitmap_sub = matches!(
+        track.codec.to_lowercase().as_str(),
+        "sup" | "sub" | "pgssub" | "hdmv_pgs_subtitle"
+    );
+
+    if want_vtt && !is_bitmap_sub {
+        let raw = String::from_utf8_lossy(&bytes);
+        let vtt = convert_subtitle_to_webvtt(&raw, &track.codec, query.offset_ms.unwrap_or(0));
+        let mut resp = vtt.into_response();
+        resp.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/vtt; charset=utf-8"),
+        );
+        resp.headers_mut().insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=3600"),
+        );
+        return Ok(resp);
+    }
 
     let mut resp = bytes.into_response();
     resp.headers_mut()

@@ -13,7 +13,7 @@ import type { JobRecord } from "@/api/types";
 import { JobRow } from "@/components/JobRow";
 import { PrismLogo } from "@/components/PrismLogo";
 import { AuthPage } from "@/pages/AuthPage";
-import { HomePage, type BrowseMode, type SortKey } from "@/pages/HomePage";
+import { HomePage, type BrowseMode } from "@/pages/HomePage";
 
 const WatchPage = lazy(() =>
   import("@/pages/WatchPage").then((m) => ({ default: m.WatchPage }))
@@ -110,11 +110,11 @@ function AppShell() {
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
-      <header className="sticky top-0 z-30 border-b border-zinc-800/70 bg-zinc-950/85 backdrop-blur safe-top">
+      <header className="sticky top-0 z-30 border-b border-zinc-800 bg-zinc-900/90 shadow-md shadow-black/40 backdrop-blur-md safe-top">
         <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-4">
           <Link
             to="/"
-            search={{ source: "", group: "", path: "", mode: "smart", sort: "recent", page: 1 }}
+            search={{ source: "", group: "", path: "", mode: "smart", page: 1 }}
             className="flex items-center gap-2 font-semibold text-white"
           >
             <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-zinc-900 ring-1 ring-white/10">
@@ -130,8 +130,8 @@ function AppShell() {
               onClick={() => setQueueOpen((v) => !v)}
               className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition ${
                 activeCount > 0
-                  ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-200"
-                  : "border-zinc-800 text-zinc-400 hover:text-white"
+                  ? "border-indigo-500/45 bg-indigo-500/15 text-indigo-200"
+                  : "border-zinc-700/80 bg-zinc-950/55 text-zinc-300 hover:border-zinc-600 hover:bg-zinc-800/80 hover:text-white"
               }`}
               title="Task queue"
             >
@@ -160,7 +160,7 @@ function AppShell() {
                   className="fixed inset-0 z-30"
                   onClick={() => setQueueOpen(false)}
                 />
-                <div className="absolute right-0 top-10 z-40 w-80 max-w-[90vw] overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950/95 shadow-2xl backdrop-blur">
+                <div className="absolute right-0 top-10 z-40 w-80 max-w-[90vw] overflow-hidden rounded-2xl border border-zinc-700/85 bg-zinc-900/98 shadow-2xl shadow-black/80 ring-1 ring-white/10 backdrop-blur-xl">
                   <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-2.5 text-xs">
                     <span className="font-semibold text-white">Task Queue</span>
                     {user.role === "admin" && (
@@ -187,7 +187,7 @@ function AppShell() {
             {user.role === "admin" && (
               <Link
                 to="/admin"
-                className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-white"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700/80 bg-zinc-950/55 text-zinc-300 hover:border-zinc-600 hover:bg-zinc-800/80 hover:text-white"
                 title="Settings"
               >
                 <Settings className="h-3.5 w-3.5" />
@@ -197,7 +197,7 @@ function AppShell() {
             <button
               type="button"
               onClick={() => setShowSwitchLogin(true)}
-              className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-800 text-zinc-400 hover:text-white"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700/80 bg-zinc-950/55 text-zinc-300 hover:border-zinc-600 hover:bg-zinc-800/80 hover:text-white"
               title={`Switch user (${user.username})`}
             >
               <Users className="h-3.5 w-3.5" />
@@ -211,7 +211,7 @@ function AppShell() {
                 await qc.invalidateQueries({ queryKey: ["auth-status"] });
                 await qc.invalidateQueries({ queryKey: ["me"] });
               }}
-              className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-800 text-zinc-400 hover:text-white"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-700/80 bg-zinc-950/55 text-zinc-300 hover:border-zinc-600 hover:bg-zinc-800/80 hover:text-white"
               title="Sign out"
             >
               <LogOut className="h-3.5 w-3.5" />
@@ -240,10 +240,6 @@ function parseBrowseSearch(search: Record<string, unknown>) {
       search.mode === "folders" || search.mode === "flat"
         ? (search.mode as BrowseMode)
         : ("smart" as BrowseMode),
-    sort:
-      search.sort === "name" || search.sort === "size" || search.sort === "duration"
-        ? (search.sort as SortKey)
-        : ("recent" as SortKey),
     page:
       typeof search.page === "number" && Number.isFinite(search.page) && search.page >= 1
         ? Math.floor(search.page)
@@ -258,10 +254,8 @@ const indexRoute = createRoute({
   path: "/",
   validateSearch: parseBrowseSearch,
   component: function IndexRouteComponent() {
-    const { source, group, path, mode, sort, page } = indexRoute.useSearch();
-    return (
-      <HomePage source={source} group={group} path={path} mode={mode} sort={sort} page={page} />
-    );
+    const { source, group, path, mode, page } = indexRoute.useSearch();
+    return <HomePage source={source} group={group} path={path} mode={mode} page={page} />;
   },
 });
 
@@ -271,14 +265,13 @@ const libraryRoute = createRoute({
   validateSearch: parseBrowseSearch,
   component: function LibraryRouteComponent() {
     const { libraryId } = libraryRoute.useParams();
-    const { group, path, mode, sort, page } = libraryRoute.useSearch();
+    const { group, path, mode, page } = libraryRoute.useSearch();
     return (
       <HomePage
         source={libraryId}
         group={group}
         path={path}
         mode={mode}
-        sort={sort}
         page={page}
       />
     );

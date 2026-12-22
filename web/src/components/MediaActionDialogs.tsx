@@ -13,6 +13,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Trash2,
   X,
 } from "lucide-react";
 import {
@@ -61,10 +62,10 @@ function ModalFrame({
       onClick={onClose}
     >
       <div
-        className={`w-full ${maxWidth} max-h-[85vh] flex flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl`}
+        className={`w-full ${maxWidth} max-h-[85vh] flex flex-col overflow-hidden rounded-2xl border border-zinc-700/85 bg-zinc-900 shadow-2xl shadow-black/80 ring-1 ring-white/10`}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-3 border-b border-zinc-800/80 px-5 py-4">
+        <div className="flex items-start justify-between gap-3 border-b border-zinc-800 px-5 py-4">
           <div className="min-w-0">
             <h3 className="truncate text-sm font-semibold text-white">{title}</h3>
             {subtitle && (
@@ -164,6 +165,7 @@ export function GroupPickerModal({
       qc.invalidateQueries({ queryKey: ["group-memberships"] }),
       qc.invalidateQueries({ queryKey: ["group-items"] }),
       qc.invalidateQueries({ queryKey: ["browse"] }),
+      qc.invalidateQueries({ queryKey: ["continue-watching"] }),
       target.kind === "item"
         ? qc.invalidateQueries({ queryKey: ["item-groups", target.item.id] })
         : qc.invalidateQueries({
@@ -356,25 +358,32 @@ export function GroupFormModal({
   group,
   onClose,
   onSaved,
+  onDeleted,
 }: {
   group: MediaGroup | null;
   onClose: () => void;
   onSaved?: (saved: MediaGroup) => void;
+  onDeleted?: (groupId: string) => void;
 }) {
   const qc = useQueryClient();
   const [name, setName] = useState(group?.name ?? "");
   const [description, setDescription] = useState(group?.description ?? "");
+  const [hideFromContinue, setHideFromContinue] = useState(
+    Boolean(group?.hide_from_continue_watching)
+  );
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const mut = useMutation({
     mutationFn: () =>
       group
-        ? api.updateGroup(group.id, name, description || null)
-        : api.createGroup(name, description || null),
+        ? api.updateGroup(group.id, name, description || null, hideFromContinue)
+        : api.createGroup(name, description || null, hideFromContinue),
     onSuccess: async (saved) => {
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["groups"] }),
         qc.invalidateQueries({ queryKey: ["group-items"] }),
+        qc.invalidateQueries({ queryKey: ["continue-watching"] }),
       ]);
       onSaved?.(saved);
       onClose();
@@ -384,15 +393,37 @@ export function GroupFormModal({
     },
   });
 
+  const deleteMut = useMutation({
+    mutationFn: () => {
+      if (!group) return Promise.resolve();
+      return api.deleteGroup(group.id);
+    },
+    onSuccess: async () => {
+      const deletedId = group?.id;
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["groups"] }),
+        qc.invalidateQueries({ queryKey: ["group-memberships"] }),
+        qc.invalidateQueries({ queryKey: ["group-items"] }),
+        qc.invalidateQueries({ queryKey: ["browse"] }),
+        qc.invalidateQueries({ queryKey: ["continue-watching"] }),
+      ]);
+      if (deletedId) onDeleted?.(deletedId);
+      onClose();
+    },
+    onError: (e) => {
+      setError(e instanceof ApiError ? e.message : "Failed to delete group");
+    },
+  });
+
   return (
-    <ModalFrame title={group ? "Edit Group" : "New Group"} onClose={onClose}>
+    <ModalFrame title={group ? "Group Settings" : "New Group"} onClose={onClose}>
       <form
         onSubmit={(e) => {
           e.preventDefault();
           if (!name.trim()) return;
           mut.mutate();
         }}
-        className="space-y-3.5"
+        className="space-y-4"
       >
         <div className="space-y-1.5">
           <label className="block text-xs font-medium text-zinc-300">Name</label>
@@ -403,7 +434,7 @@ export function GroupFormModal({
             placeholder="Name"
             maxLength={100}
             autoFocus
-            className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white placeholder-zinc-500 outline-none focus:border-indigo-500"
+            className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white placeholder-zinc-500 outline-none focus:border-indigo-500"
           />
         </div>
 
@@ -415,9 +446,38 @@ export function GroupFormModal({
             onChange={(e) => setDescription(e.target.value)}
             placeholder="Optional"
             maxLength={200}
-            className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white placeholder-zinc-500 outline-none focus:border-indigo-500"
+            className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white placeholder-zinc-500 outline-none focus:border-indigo-500"
           />
         </div>
+
+        <button
+          type="button"
+          role="switch"
+          aria-checked={hideFromContinue}
+          onClick={() => setHideFromContinue((v) => !v)}
+          className="flex w-full items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/70 px-3.5 py-2.5 text-left transition hover:border-zinc-700"
+        >
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-zinc-200">
+              Hide from Continue Watching
+            </div>
+            <div className="mt-0.5 text-[11px] text-zinc-400">
+              Don&apos;t show videos in this group in the home page Continue Watching row. Playback
+              progress is still saved.
+            </div>
+          </div>
+          <span
+            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
+              hideFromContinue ? "bg-indigo-500" : "bg-zinc-700"
+            }`}
+          >
+            <span
+              className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
+                hideFromContinue ? "translate-x-[18px]" : "translate-x-[3px]"
+              }`}
+            />
+          </span>
+        </button>
 
         {error && (
           <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
@@ -425,22 +485,56 @@ export function GroupFormModal({
           </div>
         )}
 
-        <div className="flex items-center justify-end gap-2 pt-1">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg border border-zinc-800 px-3.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-900 hover:text-white"
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            disabled={!name.trim() || mut.isPending}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-400 disabled:opacity-40"
-          >
-            <FolderPlus className="h-3.5 w-3.5" />
-            {group ? "Save" : "Create"}
-          </button>
+        <div className="flex items-center justify-between gap-2 pt-1">
+          <div>
+            {group &&
+              (confirmDelete ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={deleteMut.isPending}
+                    onClick={() => deleteMut.mutate()}
+                    className="rounded-lg bg-red-500/90 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-40"
+                  >
+                    Confirm Delete
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(false)}
+                    className="rounded-lg border border-zinc-700 px-2 py-1.5 text-xs text-zinc-400 hover:text-white"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-400 transition hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-300"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete
+                </button>
+              ))}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-zinc-700 px-3.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={!name.trim() || mut.isPending}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-400 disabled:opacity-40"
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+              {group ? "Save" : "Create"}
+            </button>
+          </div>
         </div>
       </form>
     </ModalFrame>

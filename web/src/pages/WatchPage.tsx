@@ -33,6 +33,8 @@ export function WatchPage({ itemId }: { itemId: string }) {
   const query = useQuery({
     queryKey: ["item", itemId],
     queryFn: () => api.getItem(itemId),
+    staleTime: 0,
+    refetchOnMount: "always",
   });
 
   const itemGroupsQuery = useQuery({
@@ -109,7 +111,6 @@ export function WatchPage({ itemId }: { itemId: string }) {
             group: "",
             path: summary.dir_path,
             mode: "smart",
-            sort: "recent",
             page: 1,
           }}
           onClick={(e) => {
@@ -130,8 +131,8 @@ export function WatchPage({ itemId }: { itemId: string }) {
             onClick={() => setShowGroupPicker(true)}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
               (itemGroupsQuery.data?.length ?? 0) > 0
-                ? "border-indigo-500/50 bg-indigo-500/10 text-indigo-200 hover:bg-indigo-500/20"
-                : "border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white"
+                ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25"
+                : "border-zinc-700/80 bg-zinc-900/80 text-zinc-200 hover:border-zinc-600 hover:text-white"
             }`}
           >
             <FolderPlus className="h-3.5 w-3.5" />
@@ -156,8 +157,8 @@ export function WatchPage({ itemId }: { itemId: string }) {
                 }}
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
                   showNaming
-                    ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-200"
-                    : "border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white"
+                    ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-200"
+                    : "border-zinc-700/80 bg-zinc-900/80 text-zinc-200 hover:border-zinc-600 hover:text-white"
                 }`}
               >
                 <Pencil className="h-3.5 w-3.5" />
@@ -172,8 +173,8 @@ export function WatchPage({ itemId }: { itemId: string }) {
                 }}
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
                   showIdentify
-                    ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-200"
-                    : "border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white"
+                    ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-200"
+                    : "border-zinc-700/80 bg-zinc-900/80 text-zinc-200 hover:border-zinc-600 hover:text-white"
                 }`}
               >
                 <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
@@ -196,12 +197,13 @@ export function WatchPage({ itemId }: { itemId: string }) {
       </div>
 
       <PrismPlayer
+        key={detail.summary.id}
         detail={detail}
         onSubtitleUploaded={() => void qc.invalidateQueries({ queryKey: ["item", itemId] })}
       />
 
       {showNaming && user?.role === "admin" && (
-        <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
+        <div className="rounded-2xl border border-zinc-700/80 bg-zinc-900/90 p-4 shadow-lg shadow-black/40 ring-1 ring-white/[0.06] space-y-3">
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[1fr_auto_1fr]">
             <input
               type="text"
@@ -274,7 +276,7 @@ export function WatchPage({ itemId }: { itemId: string }) {
       )}
 
       {showIdentify && user?.role === "admin" && (
-        <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-4">
+        <div className="rounded-2xl border border-zinc-700/80 bg-zinc-900/90 p-4 shadow-lg shadow-black/40 ring-1 ring-white/[0.06] space-y-4">
           <div className="flex flex-wrap items-center gap-2">
             <input
               type="text"

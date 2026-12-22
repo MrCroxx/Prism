@@ -226,7 +226,7 @@ export function MediaCardMenu({
             role="menu"
             style={{ top: pos.top, left: pos.left, width: 228 }}
             onClick={(e) => e.stopPropagation()}
-            className="fixed z-50 rounded-xl border border-zinc-800 bg-zinc-950/95 p-1.5 shadow-2xl shadow-black/60 backdrop-blur-xl"
+            className="fixed z-50 rounded-xl border border-zinc-700/85 bg-zinc-900/98 p-1.5 shadow-2xl shadow-black/80 ring-1 ring-white/10 backdrop-blur-xl"
           >
             <MenuItem
               icon={<Play className="h-3.5 w-3.5" />}
@@ -395,7 +395,7 @@ export function FolderCardMenu({
             role="menu"
             style={{ top: pos.top, left: pos.left, width: 224 }}
             onClick={(e) => e.stopPropagation()}
-            className="fixed z-50 rounded-xl border border-zinc-800 bg-zinc-950/95 p-1.5 shadow-2xl shadow-black/60 backdrop-blur-xl"
+            className="fixed z-50 rounded-xl border border-zinc-700/85 bg-zinc-900/98 p-1.5 shadow-2xl shadow-black/80 ring-1 ring-white/10 backdrop-blur-xl"
           >
             <MenuItem
               icon={<FolderOpen className="h-3.5 w-3.5" />}
