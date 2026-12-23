@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import type Hls from "hls.js";
@@ -42,7 +42,12 @@ import type {
   TrickplayManifest,
 } from "@/api/types";
 import {
+  DEFAULT_QUALITY_ID,
+  formatSourceQualitySummary,
+  getAvailableQualityPresets,
+  isValidQualityId,
   QUALITY_PRESETS,
+  resolveEffectiveQualityId,
   SUBTITLE_STYLE_VERSION,
   usePlayerStore,
   type DrawerTab,
@@ -206,6 +211,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
   const wasNativeFsRef = useRef<boolean>(false);
   const lastTouchTimeRef = useRef<number>(0);
   const userTouchedSubRef = useRef<boolean>(false);
+  const userTouchedQualityRef = useRef<boolean>(false);
 
   // Touch gesture refs (stored in local rotated-stage coordinates)
   const touchStartRef = useRef<{
@@ -293,6 +299,16 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
 
   const item = detail.summary;
   const audioStreams = detail.streams.filter((s) => s.codec_type === "audio");
+  const availableQualityPresets = useMemo(
+    () => getAvailableQualityPresets(item.width, item.height, detail.bitrate),
+    [item.width, item.height, detail.bitrate]
+  );
+  const effectiveQualityId = resolveEffectiveQualityId(qualityId, availableQualityPresets);
+  const sourceQualitySublabel = useMemo(
+    () => formatSourceQualitySummary(item.width, item.height, detail.bitrate),
+    [item.width, item.height, detail.bitrate]
+  );
+  const preferredPresetObj = QUALITY_PRESETS.find((q) => q.id === qualityId) ?? null;
   const totalDurationSec =
     (item.duration_ms ? item.duration_ms / 1000 : 0) || duration || 0;
   const startOffsetSecs = plan?.start_offset_secs ?? 0;
@@ -678,8 +694,12 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       setErrorMessage(null);
       setTime(0, totalDurationSec, 0);
 
-      const qId = opts.quality ?? usePlayerStore.getState().qualityId;
-      const preset = QUALITY_PRESETS.find((q) => q.id === qId) ?? QUALITY_PRESETS[0];
+      const rawQId = opts.quality ?? usePlayerStore.getState().qualityId;
+      const effQId = resolveEffectiveQualityId(rawQId, availableQualityPresets);
+      const preset =
+        availableQualityPresets.find((q) => q.id === effQId) ??
+        QUALITY_PRESETS.find((q) => q.id === DEFAULT_QUALITY_ID) ??
+        QUALITY_PRESETS[0];
       const audioIdx =
         opts.audioIdx !== undefined
           ? opts.audioIdx
@@ -736,6 +756,16 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
           return;
         }
 
+        const requestedStart = opts.startSec ?? 0;
+        const rawRelStart = requestedStart - resp.start_offset_secs;
+        // When DirectStream snaps to a preceding keyframe (e.g. 4-10s earlier on long-GOP x265),
+        // start playback directly at the requested timestamp inside seg_00000.m4s while keeping
+        // `resp.start_offset_secs` anchored to the true keyframe so A/V and subtitles stay locked.
+        const initialRelStart =
+          rawRelStart > 0.15 && rawRelStart < 30 ? rawRelStart : 0;
+        if (initialRelStart > 0) {
+          setTime(initialRelStart, totalDurationSec, 0);
+        }
         pendingResumeSecRef.current = 0;
         const canNativeHls = Boolean(video.canPlayType("application/vnd.apple.mpegurl"));
 
@@ -759,7 +789,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
               preferManagedMediaSource: true,
               enableWorker: true,
               lowLatencyMode: false,
-              startPosition: 0,
+              startPosition: initialRelStart,
               backBufferLength: 30,
               maxBufferLength: mobile ? 30 : 45,
               maxMaxBufferLength: mobile ? 60 : 90,
@@ -788,7 +818,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                 const targetSec = Math.max(0, resp.start_offset_secs + (video.currentTime || 0));
                 void startPlayback({
                   startSec: targetSec,
-                  quality: qId,
+                  quality: rawQId,
                   audioIdx,
                   autoplay: Boolean(opts.autoplay || !video.paused),
                   forceTranscode: opts.forceTranscode,
@@ -818,7 +848,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                 autoFallbackRef.current = true;
                 void startPlayback({
                   startSec: opts.startSec ?? 0,
-                  quality: qId,
+                  quality: rawQId,
                   audioIdx,
                   autoplay: Boolean(opts.autoplay || !video.paused),
                   forceTranscode: true,
@@ -830,7 +860,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
               if (isIos && canNativeHls && !opts.preferNativeHls) {
                 void startPlayback({
                   startSec: opts.startSec ?? 0,
-                  quality: qId,
+                  quality: rawQId,
                   audioIdx,
                   autoplay: Boolean(opts.autoplay || !video.paused),
                   forceTranscode: opts.forceTranscode,
@@ -847,6 +877,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
         }
 
         if (canNativeHls) {
+          pendingResumeSecRef.current = initialRelStart;
           video.src = resp.stream_url;
           video.load();
           if (opts.autoplay || wantPlayOnReadyRef.current) {
@@ -866,6 +897,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     },
     [
       attemptVideoPlay,
+      availableQualityPresets,
       isIos,
       isTouch,
       item.id,
@@ -884,13 +916,29 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     isMountedRef.current = true;
     hasProgressReadyRef.current = false;
     userTouchedSubRef.current = false;
+    userTouchedQualityRef.current = false;
     resetForNewItem();
     autoFallbackRef.current = false;
+
+    const cachedPrefs = qc.getQueryData<Record<string, unknown>>(["preferences"]);
+    const cachedQuality = isValidQualityId(cachedPrefs?.qualityId) ? cachedPrefs.qualityId : null;
+    if (cachedQuality && cachedQuality !== usePlayerStore.getState().qualityId) {
+      setQualityId(cachedQuality);
+    }
+    const initialQualityId = cachedQuality ?? usePlayerStore.getState().qualityId;
+
+    const resumeSec = resolveResumeSeconds(
+      item.progress,
+      getLocalProgress(item.id),
+      item.duration_ms
+    );
 
     void api
       .getPreferences()
       .then((prefs) => {
-        if (prefs && typeof prefs.subtitleStyle === "object" && prefs.subtitleStyle !== null) {
+        if (!isMountedRef.current || !prefs) return;
+        qc.setQueryData(["preferences"], prefs);
+        if (typeof prefs.subtitleStyle === "object" && prefs.subtitleStyle !== null) {
           const saved = { ...(prefs.subtitleStyle as Record<string, unknown>) };
           const savedVer = typeof saved.styleVersion === "number" ? saved.styleVersion : 1;
           // Migrate legacy v1 default `bgOpacity: 0.45` (auto-saved when users tweaked fontSize/margin)
@@ -902,6 +950,31 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
             void api.setPreferences({ subtitleStyle: saved }).catch(() => {});
           }
           setSubtitleStyle(saved as Partial<typeof subtitleStyle>);
+        }
+        if (
+          !userTouchedQualityRef.current &&
+          isValidQualityId(prefs.qualityId) &&
+          prefs.qualityId !== initialQualityId
+        ) {
+          const prevEff = resolveEffectiveQualityId(initialQualityId, availableQualityPresets);
+          const nextEff = resolveEffectiveQualityId(prefs.qualityId, availableQualityPresets);
+          setQualityId(prefs.qualityId);
+          if (nextEff !== prevEff) {
+            const v = videoRef.current;
+            const st = usePlayerStore.getState();
+            const curAbs =
+              v && st.plan
+                ? st.plan.play_method === "direct_play"
+                  ? v.currentTime
+                  : (st.plan.start_offset_secs ?? 0) + v.currentTime
+                : resumeSec;
+            void startPlayback({
+              startSec: curAbs,
+              quality: prefs.qualityId,
+              audioIdx: st.selectedAudioIndex ?? item.progress?.preferred_audio_track ?? null,
+              autoplay: Boolean(wantPlayOnReadyRef.current || (v && !v.paused)),
+            });
+          }
         }
       })
       .catch(() => {});
@@ -925,14 +998,9 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       if (smartSub) setPrimarySubId(smartSub.id);
     }
 
-    const resumeSec = resolveResumeSeconds(
-      item.progress,
-      getLocalProgress(item.id),
-      item.duration_ms
-    );
-
     void startPlayback({
       startSec: resumeSec,
+      quality: initialQualityId,
       audioIdx: item.progress?.preferred_audio_track ?? null,
       autoplay: false,
     });
@@ -1443,15 +1511,15 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     totalDurationSec > 0 ? Math.min(100, (bufferedAbs / totalDurationSec) * 100) : 0;
 
   const qualityBadge =
-    qualityId === "auto"
+    effectiveQualityId === "auto"
       ? t("player.original")
-      : qualityId.startsWith("4k")
+      : effectiveQualityId.startsWith("4k")
         ? "4K"
-        : qualityId.startsWith("1080p")
+        : effectiveQualityId.startsWith("1080p")
           ? "1080P"
-          : qualityId.startsWith("720p")
+          : effectiveQualityId.startsWith("720p")
             ? "720P"
-            : qualityId.startsWith("480p")
+            : effectiveQualityId.startsWith("480p")
               ? "480P"
               : t("player.quality");
 
@@ -1580,44 +1648,79 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       style={{ WebkitOverflowScrolling: "touch" }}
     >
       {activeDrawer === "quality" && (
-        <div className="divide-y divide-white/8 overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]">
-          {QUALITY_PRESETS.map((q) => {
-            const active = qualityId === q.id;
-            const displayLabel = q.id === "auto" ? t("player.original") : q.label;
-            const displaySublabel = q.id === "auto" ? t("player.uncapped") : q.sublabel;
-            return (
+        <div className="space-y-3">
+          <div className="divide-y divide-white/8 overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]">
+            {availableQualityPresets.map((q) => {
+              const active = effectiveQualityId === q.id;
+              const displayLabel = q.id === "auto" ? t("player.original") : q.label;
+              const displaySublabel =
+                q.id === "auto"
+                  ? sourceQualitySublabel ?? t("player.uncapped")
+                  : q.sublabel;
+              return (
+                <button
+                  key={q.id}
+                  type="button"
+                  onClick={() => {
+                    const prevEffective = effectiveQualityId;
+                    userTouchedQualityRef.current = true;
+                    setQualityId(q.id);
+                    const existingPrefs =
+                      qc.getQueryData<Record<string, unknown>>(["preferences"]) ?? {};
+                    qc.setQueryData(["preferences"], { ...existingPrefs, qualityId: q.id });
+                    void api.setPreferences({ qualityId: q.id }).catch(() => {});
+                    setActiveDrawer(null);
+                    if (q.id !== prevEffective) {
+                      void startPlayback({
+                        startSec: absoluteTimeSec,
+                        quality: q.id,
+                        autoplay: playing,
+                      });
+                    }
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition ${
+                    active
+                      ? "bg-indigo-500/20 font-medium text-white"
+                      : "text-zinc-200 hover:bg-white/[0.06]"
+                  }`}
+                >
+                  <span className="flex min-w-0 items-baseline gap-2 truncate">
+                    <span className="truncate">{displayLabel}</span>
+                    {displaySublabel && (
+                      <span className="text-[10px] font-normal tabular-nums text-zinc-400">
+                        {displaySublabel}
+                      </span>
+                    )}
+                  </span>
+                  <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                    {active && <Check className="h-3.5 w-3.5 text-indigo-300" />}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {qualityId !== "auto" && effectiveQualityId === "auto" && preferredPresetObj && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-[11px] text-zinc-400">
+              <span className="leading-snug">
+                {t("player.qualityCeilingHint", { limit: preferredPresetObj.label })}
+              </span>
               <button
-                key={q.id}
                 type="button"
                 onClick={() => {
-                  setQualityId(q.id);
-                  setActiveDrawer(null);
-                  void startPlayback({
-                    startSec: absoluteTimeSec,
-                    quality: q.id,
-                    autoplay: playing,
-                  });
+                  userTouchedQualityRef.current = true;
+                  setQualityId("auto");
+                  const existingPrefs =
+                    qc.getQueryData<Record<string, unknown>>(["preferences"]) ?? {};
+                  qc.setQueryData(["preferences"], { ...existingPrefs, qualityId: "auto" });
+                  void api.setPreferences({ qualityId: "auto" }).catch(() => {});
                 }}
-                className={`flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition ${
-                  active
-                    ? "bg-indigo-500/20 font-medium text-white"
-                    : "text-zinc-200 hover:bg-white/[0.06]"
-                }`}
+                className="shrink-0 rounded-md bg-white/10 px-2 py-1 text-[10px] font-medium text-indigo-200 transition hover:bg-white/18 hover:text-white"
               >
-                <span className="flex min-w-0 items-baseline gap-2 truncate">
-                  <span className="truncate">{displayLabel}</span>
-                  {displaySublabel && (
-                    <span className="text-[10px] font-normal text-zinc-400">
-                      {displaySublabel}
-                    </span>
-                  )}
-                </span>
-                <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-                  {active && <Check className="h-3.5 w-3.5 text-indigo-300" />}
-                </span>
+                {t("player.switchToUnlimited")}
               </button>
-            );
-          })}
+            </div>
+          )}
         </div>
       )}
 
@@ -2207,7 +2310,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
             primarySubId={primarySubId}
             secondarySubId={secondarySubId}
             absoluteTimeSec={absoluteTimeSec}
-            startOffsetSecs={startOffsetSecs}
+            startOffsetSecs={plan?.play_method === "direct_play" ? 0 : startOffsetSecs}
             offsetMs={subtitleOffsetMs}
             stylePrefs={subtitleStyle}
           />
@@ -2666,7 +2769,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                       className={`flex h-8 items-center justify-center rounded-lg px-2 text-xs font-medium transition hover:bg-white/15 ${
                         activeDrawer === "quality"
                           ? "bg-white/15 text-indigo-300"
-                          : qualityId !== "auto"
+                          : effectiveQualityId !== "auto"
                             ? "text-indigo-300"
                             : "text-zinc-200 hover:text-white"
                       }`}

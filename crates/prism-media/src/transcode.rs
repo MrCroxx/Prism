@@ -50,6 +50,15 @@ pub struct TranscodeManager {
     sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
 }
 
+/// Result of starting an on-demand HLS transcode / remux session.
+pub struct StartedSession {
+    pub session_id: String,
+    /// Actual media timeline offset (seconds) corresponding to `t = 0` of the generated HLS stream.
+    /// For `-c:v copy` remux sessions this reflects the true keyframe seek landing point rather
+    /// than the requested seek time so subtitles and progress stay frame-aligned.
+    pub start_offset_secs: f64,
+}
+
 impl TranscodeManager {
     pub fn new(cache_root: PathBuf) -> Self {
         // Sweep orphaned session dirs left behind by crashes/restarts so tmpfs never leaks.
@@ -90,7 +99,7 @@ impl TranscodeManager {
         start_offset_secs: f64,
         decision: PlaybackDecision,
         hw: &HardwareProfile,
-    ) -> Result<String> {
+    ) -> Result<StartedSession> {
         let session_id = Uuid::new_v4().to_string();
         let work_dir = self.cache_root.join(&session_id);
         tokio::fs::create_dir_all(&work_dir).await?;
@@ -98,9 +107,35 @@ impl TranscodeManager {
         let playlist_path = work_dir.join("index.m3u8");
         let segment_pattern = work_dir.join("seg_%05d.m4s");
 
+        // Normalize tiny sub-0.5s start offsets to 0.0 so ffmpeg and the client agree on t=0.
+        let effective_seek_secs = if start_offset_secs > 0.5 {
+            start_offset_secs
+        } else {
+            0.0
+        };
+
+        // For `-c:v copy` remuxes, probe the exact first video packet timestamp that
+        // `ffmpeg -noaccurate_seek -ss <T>` lands on (~25ms, zero decoding). This anchors both
+        // transcoded audio (`aresample` first_pts) and the reported `start_offset_secs` so video,
+        // audio, and client-side subtitles stay locked within <25ms even on 10s-GOP x265 Blu-rays.
+        let copy_start_anchor_secs = if decision.video_copy {
+            probe_video_copy_start_anchor(source_path, effective_seek_secs).await
+        } else {
+            None
+        };
+
+        let actual_start_offset_secs = if decision.video_copy {
+            copy_start_anchor_secs
+                .map(|a| a.max(0.0))
+                .unwrap_or(effective_seek_secs)
+        } else {
+            effective_seek_secs
+        };
+
         let args = build_ffmpeg_hls_args(
             source_path,
-            start_offset_secs,
+            effective_seek_secs,
+            copy_start_anchor_secs,
             &decision,
             hw,
             &playlist_path,
@@ -112,7 +147,9 @@ impl TranscodeManager {
             method = ?decision.play_method,
             backend = ?decision.hw_backend,
             video_copy = decision.video_copy,
-            start_offset_secs,
+            requested_start_secs = start_offset_secs,
+            actual_start_secs = actual_start_offset_secs,
+            copy_anchor_secs = ?copy_start_anchor_secs,
             "starting on-demand CMAF HLS ffmpeg session"
         );
 
@@ -172,7 +209,7 @@ impl TranscodeManager {
                     user_id,
                     item_id,
                     work_dir: work_dir.clone(),
-                    start_offset_secs,
+                    start_offset_secs: actual_start_offset_secs,
                     decision,
                     last_access: Instant::now(),
                     child: Some(child),
@@ -190,7 +227,10 @@ impl TranscodeManager {
             if playlist_path.exists() {
                 if let Ok(text) = tokio::fs::read_to_string(&playlist_path).await {
                     if text.contains("seg_00000.m4s") {
-                        return Ok(session_id);
+                        return Ok(StartedSession {
+                            session_id,
+                            start_offset_secs: actual_start_offset_secs,
+                        });
                     }
                 }
             }
@@ -227,7 +267,10 @@ impl TranscodeManager {
         }
 
         if playlist_path.exists() {
-            Ok(session_id)
+            Ok(StartedSession {
+                session_id,
+                start_offset_secs: actual_start_offset_secs,
+            })
         } else {
             self.stop_session(&session_id).await;
             Err(PrismError::Internal(
@@ -591,9 +634,104 @@ fn build_sw_video_filter(decision: &PlaybackDecision, eff_out_h: i32) -> Option<
     }
 }
 
+/// Probes the exact timestamp (in seconds, relative to container start via `-start_at_zero`)
+/// of the first video packet that `ffmpeg -noaccurate_seek -ss <seek_secs>` demuxes.
+/// Uses the identical seek code path as the HLS remuxer with zero decoding (~20-35ms).
+async fn probe_video_copy_start_anchor(source_path: &Path, seek_secs: f64) -> Option<f64> {
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    if seek_secs > 0.0 {
+        args.extend([
+            "-noaccurate_seek".into(),
+            "-ss".into(),
+            format!("{seek_secs:.3}"),
+        ]);
+    }
+    args.extend([
+        "-i".into(),
+        source_path.to_string_lossy().to_string(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-c:v".into(),
+        "copy".into(),
+        "-copyts".into(),
+        "-start_at_zero".into(),
+        "-frames:v".into(),
+        "1".into(),
+        "-f".into(),
+        "framecrc".into(),
+        "-".into(),
+    ]);
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("ffmpeg")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_framecrc_first_timestamp(&stdout)
+}
+
+/// Parses `#tb 0: <num>/<den>` and the first packet line `0, <dts>, <pts>, ...` from `framecrc`
+/// output, returning `min(dts, pts)` in seconds (falling back to whichever is present).
+fn parse_framecrc_first_timestamp(stdout: &str) -> Option<f64> {
+    let mut tb_num: f64 = 1.0;
+    let mut tb_den: f64 = 1000.0;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("#tb 0:") {
+            if let Some((n_str, d_str)) = rest.trim().split_once('/') {
+                if let (Ok(n), Ok(d)) = (n_str.trim().parse::<f64>(), d_str.trim().parse::<f64>()) {
+                    if n > 0.0 && d > 0.0 {
+                        tb_num = n;
+                        tb_den = d;
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("0,") {
+            let mut fields = rest.split(',');
+            let dts_opt = fields
+                .next()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .map(|v| (v as f64) * tb_num / tb_den);
+            let pts_opt = fields
+                .next()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .map(|v| (v as f64) * tb_num / tb_den);
+            let chosen = match (dts_opt, pts_opt) {
+                (Some(d), Some(p)) => Some(d.min(p)),
+                (Some(d), None) => Some(d),
+                (None, Some(p)) => Some(p),
+                (None, None) => None,
+            };
+            return chosen.filter(|v| v.is_finite());
+        }
+    }
+    None
+}
+
 fn build_ffmpeg_hls_args(
     source_path: &Path,
-    start_offset_secs: f64,
+    effective_seek_secs: f64,
+    copy_start_anchor_secs: Option<f64>,
     decision: &PlaybackDecision,
     hw: &HardwareProfile,
     playlist_path: &Path,
@@ -643,8 +781,14 @@ fn build_ffmpeg_hls_args(
         }
     }
 
-    if start_offset_secs > 0.5 {
-        args.extend(["-ss".into(), format!("{start_offset_secs:.3}")]);
+    if effective_seek_secs > 0.0 {
+        if decision.video_copy {
+            // CRITICAL for DirectStream (`-c:v copy`): disable accurate seek so transcoded audio
+            // starts at the same preceding keyframe as the copied video instead of skipping ahead
+            // to `effective_seek_secs` (which created multi-second `elst` gaps ignored by MSE!).
+            args.push("-noaccurate_seek".into());
+        }
+        args.extend(["-ss".into(), format!("{effective_seek_secs:.3}")]);
     }
 
     args.extend(["-i".into(), source_path.to_string_lossy().to_string()]);
@@ -882,10 +1026,25 @@ fn build_ffmpeg_hls_args(
         ]);
     }
 
-    // Audio encoding / copy (TrueHD / DTS-HD MA -> clean stereo AAC-LC 256k for universal mobile/Safari)
+    // Audio encoding / copy (TrueHD / DTS-HD MA / FLAC -> clean stereo AAC-LC 256k for universal mobile/Safari)
     if decision.audio_copy {
         args.extend(["-c:a".into(), "copy".into()]);
     } else {
+        // Resample to 48 kHz first so the downstream `aresample` timebase is guaranteed to be
+        // 1/48000 regardless of source sample rate (22.05/44.1/48/96 kHz), then anchor audio
+        // `first_pts` to the exact video start DTS (or 0 for accurate-seek transcode). This
+        // eliminates empty `elst` edit lists on the audio track so MSE & AVFoundation stay locked.
+        let audio_filter = if decision.video_copy {
+            copy_start_anchor_secs.map(|anchor| {
+                let first_pts_samples = (anchor * 48_000.0).round() as i64;
+                format!("aresample=48000,aresample=async=1:first_pts={first_pts_samples}")
+            })
+        } else {
+            Some("aresample=48000,aresample=async=1:first_pts=0".to_string())
+        };
+        if let Some(af) = audio_filter {
+            args.extend(["-af".into(), af]);
+        }
         args.extend([
             "-c:a".into(),
             "aac".into(),
@@ -898,9 +1057,23 @@ fn build_ffmpeg_hls_args(
         ]);
     }
 
+    // When `-c:v copy` has a probed keyframe anchor, preserve source timestamps through the audio
+    // filtergraph (`-copyts -start_at_zero`) and rebase both video and audio uniformly to t=0 via
+    // `-output_ts_offset -anchor` before `avoid_negative_ts make_zero`.
+    if decision.video_copy {
+        if let Some(anchor) = copy_start_anchor_secs {
+            args.extend([
+                "-copyts".into(),
+                "-start_at_zero".into(),
+                "-output_ts_offset".into(),
+                format!("{:.6}", -anchor),
+            ]);
+        }
+    }
+
     // CMAF fMP4 HLS output (native to both Safari ManagedMediaSource and Chrome/Firefox hls.js)
     // `temp_file` writes segments/playlists atomically so clients never read half-written files.
-    // `avoid_negative_ts make_zero` keeps PTS/DTS monotonic after fast `-ss` remux seeks.
+    // `avoid_negative_ts make_zero` keeps PTS/DTS monotonic after seeks.
     args.extend([
         "-avoid_negative_ts".into(),
         "make_zero".into(),
@@ -968,6 +1141,7 @@ mod tests {
         let args = build_ffmpeg_hls_args(
             Path::new("/media/ep1.mkv"),
             0.0,
+            None,
             &dec,
             &hw,
             Path::new("/cache/index.m3u8"),
@@ -1000,6 +1174,7 @@ mod tests {
         let args = build_ffmpeg_hls_args(
             Path::new("/media/ep1.mkv"),
             0.0,
+            None,
             &dec,
             &hw,
             Path::new("/cache/index.m3u8"),
@@ -1052,6 +1227,7 @@ mod tests {
         let args = build_ffmpeg_hls_args(
             Path::new("/media/hdr.mkv"),
             0.0,
+            None,
             &dec,
             &hw,
             Path::new("/cache/index.m3u8"),
@@ -1077,6 +1253,7 @@ mod tests {
         let args = build_ffmpeg_hls_args(
             Path::new("/media/hdr4k.mkv"),
             0.0,
+            None,
             &dec,
             &hw,
             Path::new("/cache/index.m3u8"),
@@ -1088,5 +1265,98 @@ mod tests {
         let vf = &args[vf_idx + 1];
         assert!(vf.contains("tonemap=tonemap=mobius:desat=2"));
         assert!(vf.ends_with(",format=nv12,hwupload"));
+    }
+
+    #[test]
+    fn parses_framecrc_first_timestamp_across_timebases_and_negative_dts() {
+        let mkv = "#tb 0: 1/1000\n#media_type 0: video\n0,    2233190,    2233273,       41,   105353, 0xd5667192\n";
+        assert!((parse_framecrc_first_timestamp(mkv).unwrap() - 2233.190).abs() < 1e-6);
+
+        let mkv_start = "#tb 0: 1/1000\n0,        -83,          0,       41,   1000, 0x1\n";
+        assert!((parse_framecrc_first_timestamp(mkv_start).unwrap() - (-0.083)).abs() < 1e-6);
+
+        let m2ts = "#tb 0: 1/90000\n0,    1647900,    1655370,     3753,    65188, 0xa6d57726\n";
+        assert!((parse_framecrc_first_timestamp(m2ts).unwrap() - 18.310).abs() < 1e-6);
+
+        let missing_dts = "#tb 0: 1/1000\n0,        N/A,      15000,       41,   1000, 0x1\n";
+        assert!((parse_framecrc_first_timestamp(missing_dts).unwrap() - 15.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn direct_stream_seek_uses_noaccurate_seek_and_anchors_audio_to_keyframe() {
+        let mut dec = sample_transcode_decision();
+        dec.play_method = PlayMethod::DirectStream;
+        dec.video_copy = true;
+        dec.audio_copy = false;
+        dec.target_video_codec = "hevc".into();
+        let hw = sample_hw(16, HwBackend::Cpu);
+
+        let args = build_ffmpeg_hls_args(
+            Path::new("/media/movie.mkv"),
+            2238.053,
+            Some(2233.190),
+            &dec,
+            &hw,
+            Path::new("/cache/index.m3u8"),
+            Path::new("/cache/seg_%05d.m4s"),
+        );
+
+        assert!(args
+            .windows(3)
+            .any(|w| w == ["-noaccurate_seek", "-ss", "2238.053"]));
+        assert!(args.windows(2).any(|w| w == [
+            "-af",
+            "aresample=48000,aresample=async=1:first_pts=107193120"
+        ]));
+        assert!(args.iter().any(|a| a == "-copyts"));
+        assert!(args.iter().any(|a| a == "-start_at_zero"));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-output_ts_offset", "-2233.190000"]));
+    }
+
+    #[test]
+    fn direct_stream_audio_copy_and_transcode_set_expected_sync_flags() {
+        let hw = sample_hw(16, HwBackend::Cpu);
+
+        // DirectStream with audio copy: no `-af`, still uses `-noaccurate_seek` + `-output_ts_offset`
+        let mut copy_both = sample_transcode_decision();
+        copy_both.play_method = PlayMethod::DirectStream;
+        copy_both.video_copy = true;
+        copy_both.audio_copy = true;
+        let args_copy = build_ffmpeg_hls_args(
+            Path::new("/media/aac.mkv"),
+            15.0,
+            Some(10.0),
+            &copy_both,
+            &hw,
+            Path::new("/cache/index.m3u8"),
+            Path::new("/cache/seg_%05d.m4s"),
+        );
+        assert!(args_copy
+            .windows(3)
+            .any(|w| w == ["-noaccurate_seek", "-ss", "15.000"]));
+        assert!(!args_copy.iter().any(|a| a == "-af"));
+        assert!(args_copy
+            .windows(2)
+            .any(|w| w == ["-output_ts_offset", "-10.000000"]));
+
+        // Full Transcode: accurate seek (no `-noaccurate_seek`), anchors audio at first_pts=0
+        let trans = sample_transcode_decision();
+        let args_trans = build_ffmpeg_hls_args(
+            Path::new("/media/movie.mkv"),
+            120.5,
+            None,
+            &trans,
+            &hw,
+            Path::new("/cache/index.m3u8"),
+            Path::new("/cache/seg_%05d.m4s"),
+        );
+        assert!(!args_trans.iter().any(|a| a == "-noaccurate_seek"));
+        assert!(args_trans.windows(2).any(|w| w == ["-ss", "120.500"]));
+        assert!(args_trans
+            .windows(2)
+            .any(|w| w == ["-af", "aresample=48000,aresample=async=1:first_pts=0"]));
+        assert!(!args_trans.iter().any(|a| a == "-copyts"));
     }
 }

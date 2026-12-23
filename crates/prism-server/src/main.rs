@@ -101,6 +101,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| config.hw_accel_mode.clone());
     let hw_profile = prism_media::hw::probe_hardware(&effective_hw_mode).await;
     let transcoder = prism_media::TranscodeManager::new(config.transcode_cache_dir());
+    let subtitles = prism_media::SubtitleExtractor::new();
     let (job_events, _) = broadcast::channel(256);
     let jobs = jobs::JobManager::new(db.clone(), config.clone(), job_events.clone());
 
@@ -109,6 +110,7 @@ async fn main() -> anyhow::Result<()> {
         db,
         hw: Arc::new(RwLock::new(hw_profile)),
         transcoder,
+        subtitles,
         jobs,
         job_events,
         auth_bypass_cidrs: Arc::new(RwLock::new(bypass_cidrs)),

@@ -1619,6 +1619,37 @@ impl Database {
         Ok((source_path, track, file_path))
     }
 
+    pub async fn list_embedded_subtitles_for_item(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<SubtitleTrack>> {
+        let rows = sqlx::query(
+            "SELECT id, media_item_id, source, stream_index, codec, language, title, is_default, is_forced
+             FROM media_subtitles
+             WHERE media_item_id = ? AND source = 'embedded' AND stream_index IS NOT NULL
+             ORDER BY stream_index ASC",
+        )
+        .bind(item_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(SubtitleTrack {
+                id: row.try_get("id")?,
+                media_item_id: row.try_get("media_item_id")?,
+                source: row.try_get("source")?,
+                stream_index: row.try_get("stream_index")?,
+                codec: row.try_get("codec")?,
+                language: row.try_get("language")?,
+                title: row.try_get("title")?,
+                is_default: row.try_get::<i64, _>("is_default")? != 0,
+                is_forced: row.try_get::<i64, _>("is_forced")? != 0,
+            });
+        }
+        Ok(out)
+    }
+
     pub async fn add_uploaded_subtitle(
         &self,
         user: &User,
