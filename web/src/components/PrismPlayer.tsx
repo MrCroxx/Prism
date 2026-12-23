@@ -10,7 +10,9 @@ import {
   Check,
   Lock,
   Maximize,
+  Maximize2,
   Minimize,
+  Minimize2,
   Minus,
   Pause,
   Play,
@@ -131,11 +133,19 @@ function getViewportSize(): { width: number; height: number } {
 
 type WebkitFullscreenDocument = Document & {
   webkitFullscreenElement?: Element | null;
+  webkitFullscreenEnabled?: boolean;
   webkitExitFullscreen?: () => Promise<void> | void;
 };
 
 type WebkitFullscreenElement = HTMLElement & {
   webkitRequestFullscreen?: () => Promise<void> | void;
+};
+
+type WebkitVideoElement = HTMLVideoElement & {
+  webkitSupportsFullscreen?: boolean;
+  webkitDisplayingFullscreen?: boolean;
+  webkitEnterFullscreen?: () => void;
+  webkitExitFullscreen?: () => void;
 };
 
 function getNativeFullscreenElement(): Element | null {
@@ -148,11 +158,38 @@ function getNativeFullscreenElement(): Element | null {
 }
 
 function canRequestContainerFullscreen(el: HTMLElement | null): boolean {
-  if (!el) return false;
+  if (!el || typeof document === "undefined") return false;
+  const wkDoc = document as WebkitFullscreenDocument;
   const wk = el as WebkitFullscreenElement;
+  if (typeof el.requestFullscreen === "function" && document.fullscreenEnabled !== false) {
+    return true;
+  }
+  if (
+    typeof wk.webkitRequestFullscreen === "function" &&
+    wkDoc.webkitFullscreenEnabled !== false
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function canUseWebkitVideoFullscreen(video: HTMLVideoElement | null): boolean {
+  if (!video) return false;
+  const wk = video as WebkitVideoElement;
+  return typeof wk.webkitEnterFullscreen === "function";
+}
+
+function needsServerBurnInForNativeFs(codec: string): boolean {
+  const c = codec.toLowerCase();
   return (
-    typeof el.requestFullscreen === "function" ||
-    typeof wk.webkitRequestFullscreen === "function"
+    c === "ass" ||
+    c === "ssa" ||
+    c === "sup" ||
+    c === "vobsub" ||
+    c === "dvd_subtitle" ||
+    c === "hdmv_pgs_subtitle" ||
+    c === "pgssub" ||
+    c.includes("pgs")
   );
 }
 
@@ -212,6 +249,17 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
   const lastTouchTimeRef = useRef<number>(0);
   const userTouchedSubRef = useRef<boolean>(false);
   const userTouchedQualityRef = useRef<boolean>(false);
+  const isSystemVideoFsRef = useRef<boolean>(false);
+  const activeBurnSubIdRef = useRef<string | null>(null);
+  const nativeTrackRef = useRef<HTMLTrackElement | null>(null);
+  const hlsListenersRef = useRef<{
+    hls: Hls;
+    onManifest: () => void;
+    onError: (
+      _ev: unknown,
+      data: { fatal?: boolean; type?: string; details?: string; response?: { code?: number } }
+    ) => void;
+  } | null>(null);
 
   // Touch gesture refs (stored in local rotated-stage coordinates)
   const touchStartRef = useRef<{
@@ -237,6 +285,10 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
   const [uploadingSub, setUploadingSub] = useState(false);
   const [subDrawerTab, setSubDrawerTab] = useState<"tracks" | "settings">("tracks");
   const [offsetDraft, setOffsetDraft] = useState("0.0");
+  const [isOsContainerFs, setIsOsContainerFs] = useState(false);
+  const [isSystemVideoFs, setIsSystemVideoFs] = useState(false);
+  const [activeBurnSubId, setActiveBurnSubId] = useState<string | null>(null);
+  const [supportsSystemFs, setSupportsSystemFs] = useState(true);
 
   const {
     playing,
@@ -379,9 +431,20 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     };
   }, [viewportFullscreen]);
 
+  const isSystemFullscreen = isOsContainerFs || isSystemVideoFs;
+  const isCustomFullscreen = viewportFullscreen && !isOsContainerFs;
+
+  useEffect(() => {
+    setSupportsSystemFs(
+      canRequestContainerFullscreen(fullscreenRootRef.current) ||
+        canUseWebkitVideoFullscreen(videoRef.current)
+    );
+  }, [item.id]);
+
   useEffect(() => {
     const onFsChange = () => {
       const isNativeFs = Boolean(getNativeFullscreenElement());
+      setIsOsContainerFs(isNativeFs);
       if (isNativeFs) {
         wasNativeFsRef.current = true;
       } else if (wasNativeFsRef.current) {
@@ -402,6 +465,111 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       document.removeEventListener("webkitfullscreenchange", onFsChange);
     };
   }, [setLandscapeRotation, setViewportFullscreen]);
+
+  const clearNativeSubtitleTrack = useCallback((video?: HTMLVideoElement | null) => {
+    const track = nativeTrackRef.current;
+    if (track) {
+      try {
+        track.track.mode = "disabled";
+      } catch {
+        // ignore
+      }
+      track.remove();
+      nativeTrackRef.current = null;
+    }
+    const v = video ?? videoRef.current;
+    if (v) {
+      for (let i = 0; i < v.textTracks.length; i++) {
+        try {
+          v.textTracks[i].mode = "disabled";
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, []);
+
+  // Sync a single HTTP WebVTT <track> element for iOS/Safari native AVPlayerViewController fullscreen.
+  // Text/dual subtitles render natively via `/api/v1/subtitles/{id}?format=vtt&secondary_id=...&offset_ms=...`;
+  // when primary is PGS/VobSub/ASS (burned into video by server), only an optional secondary text track is attached.
+  const syncNativeSubtitleTrack = useCallback(
+    (
+      video: HTMLVideoElement,
+      primaryTrack: SubtitleTrack | null,
+      secondaryTrack: SubtitleTrack | null,
+      activePlan: PlaybackPlanResponse | null,
+      subOffsetMs: number,
+      show: boolean
+    ) => {
+      if (!show) {
+        clearNativeSubtitleTrack(video);
+        return;
+      }
+
+      const primaryIsBurned = primaryTrack
+        ? needsServerBurnInForNativeFs(primaryTrack.codec)
+        : false;
+      const baseOffset =
+        activePlan?.play_method === "direct_play" ? 0 : (activePlan?.start_offset_secs ?? 0);
+      const trackOffsetMs = Math.round(-baseOffset * 1000 - subOffsetMs);
+
+      let trackUrl: string | null = null;
+      let label = "Subtitles";
+      let srclang = "und";
+
+      if (primaryTrack && !primaryIsBurned) {
+        const params = new URLSearchParams({
+          format: "vtt",
+          offset_ms: String(trackOffsetMs),
+        });
+        if (secondaryTrack && secondaryTrack.id !== primaryTrack.id) {
+          params.set("secondary_id", secondaryTrack.id);
+        }
+        trackUrl = `/api/v1/subtitles/${encodeURIComponent(primaryTrack.id)}?${params.toString()}`;
+        label = primaryTrack.title || formatLanguageName(primaryTrack.language) || "Subtitles";
+        srclang = (primaryTrack.language || "und").slice(0, 10);
+      } else if (primaryIsBurned && secondaryTrack) {
+        const params = new URLSearchParams({
+          format: "vtt",
+          offset_ms: String(trackOffsetMs),
+        });
+        trackUrl = `/api/v1/subtitles/${encodeURIComponent(secondaryTrack.id)}?${params.toString()}`;
+        label = secondaryTrack.title || formatLanguageName(secondaryTrack.language) || "Subtitles";
+        srclang = (secondaryTrack.language || "und").slice(0, 10);
+      }
+
+      if (!trackUrl) {
+        clearNativeSubtitleTrack(video);
+        return;
+      }
+
+      const existing = nativeTrackRef.current;
+      if (existing && existing.parentElement === video && existing.getAttribute("src") === trackUrl) {
+        try {
+          existing.track.mode = "showing";
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      clearNativeSubtitleTrack(video);
+      const track = document.createElement("track");
+      track.kind = "subtitles";
+      track.label = label;
+      track.srclang = srclang;
+      track.default = true;
+      track.src = trackUrl;
+      video.appendChild(track);
+      nativeTrackRef.current = track;
+      try {
+        track.track.mode = "showing";
+      } catch {
+        // ignore
+      }
+    },
+    [clearNativeSubtitleTrack]
+  );
 
   // Configure non-standard mobile inline playback attributes on <video> (Safari / WeChat / QQ / Android WebViews)
   useEffect(() => {
@@ -454,6 +622,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       const hls = hlsRef.current;
       if (hls) {
         hlsRef.current = null;
+        hlsListenersRef.current = null;
         try {
           hls.stopLoad();
           hls.detachMedia();
@@ -467,6 +636,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
         }
       }
       const video = opts?.video ?? videoRef.current;
+      clearNativeSubtitleTrack(video);
       if (video) {
         isCleaningVideoRef.current = true;
         if (opts?.forUnmount) {
@@ -506,7 +676,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
         void api.stopSession(sid).catch(() => {});
       }
     },
-    []
+    [clearNativeSubtitleTrack]
   );
 
   const scheduleHideControls = useCallback(() => {
@@ -683,16 +853,29 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       autoplay?: boolean;
       forceTranscode?: boolean;
       preferNativeHls?: boolean;
+      burnSubId?: string | null;
+      burnSubOffsetMs?: number | null;
+      preserveNativeFs?: boolean;
     }) => {
       const video = videoRef.current;
       if (!video) return;
 
       const reqId = ++playbackReqIdRef.current;
-      stopCurrentSession();
+      const preserveNativeFs = Boolean(opts.preserveNativeFs);
+      const prevSessionId = activeSessionRef.current;
+
+      // When swapping to a burn-in HLS stream inside iOS AVPlayerViewController, keep the current
+      // <video> element alive until the new manifest is ready so Safari stays in native fullscreen.
+      if (!preserveNativeFs) {
+        stopCurrentSession();
+        activeBurnSubIdRef.current = opts.burnSubId ?? null;
+        setActiveBurnSubId(opts.burnSubId ?? null);
+        setTime(0, totalDurationSec, 0);
+      }
+
       wantPlayOnReadyRef.current = Boolean(opts.autoplay);
       setBuffering(true);
       setErrorMessage(null);
-      setTime(0, totalDurationSec, 0);
 
       const rawQId = opts.quality ?? usePlayerStore.getState().qualityId;
       const effQId = resolveEffectiveQualityId(rawQId, availableQualityPresets);
@@ -711,6 +894,8 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
         audio_stream_index: audioIdx,
         start_time_secs: opts.startSec ?? 0,
         force_transcode: opts.forceTranscode ?? false,
+        burn_sub_id: opts.burnSubId ?? null,
+        burn_sub_offset_ms: opts.burnSubId ? (opts.burnSubOffsetMs ?? 0) : null,
       };
 
       try {
@@ -724,8 +909,13 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
           return;
         }
 
+        activeBurnSubIdRef.current = opts.burnSubId ?? null;
+        setActiveBurnSubId(opts.burnSubId ?? null);
         setPlan(resp);
         activeSessionRef.current = resp.session_id;
+        if (preserveNativeFs && prevSessionId && prevSessionId !== resp.session_id) {
+          void api.stopSession(prevSessionId).catch(() => {});
+        }
 
         if (resp.play_method === "direct_play") {
           const targetStart = opts.startSec ?? 0;
@@ -768,8 +958,10 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
         }
         pendingResumeSecRef.current = 0;
         const canNativeHls = Boolean(video.canPlayType("application/vnd.apple.mpegurl"));
+        const useNativeHlsNow =
+          Boolean(opts.preferNativeHls) || (preserveNativeFs && canNativeHls && !hlsRef.current);
 
-        if (!opts.preferNativeHls) {
+        if (!useNativeHlsNow) {
           // Dynamically load hls.js (~500KB) ONLY when actually streaming HLS (Direct Play skips it!)
           const { default: HlsCtor } = await import("hls.js");
           if (
@@ -785,31 +977,43 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
             let netRetries = 0;
             let mediaRetries = 0;
 
-            const hls = new HlsCtor({
-              preferManagedMediaSource: true,
-              enableWorker: true,
-              lowLatencyMode: false,
-              startPosition: initialRelStart,
-              backBufferLength: 30,
-              maxBufferLength: mobile ? 30 : 45,
-              maxMaxBufferLength: mobile ? 60 : 90,
-              xhrSetup: (xhr) => {
-                xhr.withCredentials = true;
-              },
-            });
-            hlsRef.current = hls;
-            hls.loadSource(resp.stream_url);
-            hls.attachMedia(video);
+            const reuseExistingHls = Boolean(preserveNativeFs && hlsRef.current);
+            const hls = reuseExistingHls
+              ? hlsRef.current!
+              : new HlsCtor({
+                  preferManagedMediaSource: true,
+                  enableWorker: true,
+                  lowLatencyMode: false,
+                  startPosition: initialRelStart,
+                  backBufferLength: 30,
+                  maxBufferLength: mobile ? 30 : 45,
+                  maxMaxBufferLength: mobile ? 60 : 90,
+                  xhrSetup: (xhr) => {
+                    xhr.withCredentials = true;
+                  },
+                });
 
-            hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
+            if (reuseExistingHls) {
+              const prevListeners = hlsListenersRef.current;
+              if (prevListeners && prevListeners.hls === hls) {
+                hls.off(HlsCtor.Events.MANIFEST_PARSED, prevListeners.onManifest);
+                hls.off(HlsCtor.Events.ERROR, prevListeners.onError as never);
+              }
+              hls.config.startPosition = initialRelStart;
+              hls.stopLoad();
+            } else {
+              hlsRef.current = hls;
+            }
+
+            const onManifest = () => {
               if (reqId !== playbackReqIdRef.current) return;
               setBuffering(false);
               if (opts.autoplay || wantPlayOnReadyRef.current) {
                 attemptVideoPlay(video, false);
               }
-            });
+            };
 
-            hls.on(HlsCtor.Events.ERROR, (_ev, data) => {
+            const onError = (_ev: unknown, data: { fatal?: boolean; type?: string; details?: string; response?: { code?: number } }) => {
               if (reqId !== playbackReqIdRef.current) return;
 
               // Rolling cache pruned an older segment (HTTP 410 Gone) when user sought far backwards:
@@ -822,6 +1026,9 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                   audioIdx,
                   autoplay: Boolean(opts.autoplay || !video.paused),
                   forceTranscode: opts.forceTranscode,
+                  burnSubId: opts.burnSubId,
+                  burnSubOffsetMs: opts.burnSubOffsetMs,
+                  preserveNativeFs,
                 });
                 return;
               }
@@ -852,6 +1059,9 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                   audioIdx,
                   autoplay: Boolean(opts.autoplay || !video.paused),
                   forceTranscode: true,
+                  burnSubId: opts.burnSubId,
+                  burnSubOffsetMs: opts.burnSubOffsetMs,
+                  preserveNativeFs,
                 });
                 return;
               }
@@ -865,13 +1075,24 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                   autoplay: Boolean(opts.autoplay || !video.paused),
                   forceTranscode: opts.forceTranscode,
                   preferNativeHls: true,
+                  burnSubId: opts.burnSubId,
+                  burnSubOffsetMs: opts.burnSubOffsetMs,
+                  preserveNativeFs,
                 });
                 return;
               }
 
               setBuffering(false);
               setErrorMessage(`Playback failed (${data.details}). Try switching quality or retrying.`);
-            });
+            };
+
+            hlsListenersRef.current = { hls, onManifest, onError };
+            hls.on(HlsCtor.Events.MANIFEST_PARSED, onManifest);
+            hls.on(HlsCtor.Events.ERROR, onError as never);
+            hls.loadSource(resp.stream_url);
+            if (!reuseExistingHls) {
+              hls.attachMedia(video);
+            }
             return;
           }
         }
@@ -879,7 +1100,9 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
         if (canNativeHls) {
           pendingResumeSecRef.current = initialRelStart;
           video.src = resp.stream_url;
-          video.load();
+          if (!preserveNativeFs) {
+            video.load();
+          }
           if (opts.autoplay || wantPlayOnReadyRef.current) {
             attemptVideoPlay(video, false);
           } else {
@@ -910,6 +1133,70 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     ]
   );
 
+  const startPlaybackRef = useRef(startPlayback);
+  startPlaybackRef.current = startPlayback;
+
+  // Listen for iOS/macOS Safari native <video> fullscreen lifecycle (`webkitbeginfullscreen` / `webkitendfullscreen`)
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    const onBegin = () => {
+      isSystemVideoFsRef.current = true;
+      setIsSystemVideoFs(true);
+    };
+
+    const onEnd = () => {
+      isSystemVideoFsRef.current = false;
+      setIsSystemVideoFs(false);
+      clearNativeSubtitleTrack(video);
+
+      if (activeBurnSubIdRef.current !== null) {
+        activeBurnSubIdRef.current = null;
+        setActiveBurnSubId(null);
+        const st = usePlayerStore.getState();
+        const curAbs =
+          st.plan?.play_method === "direct_play"
+            ? video.currentTime
+            : (st.plan?.start_offset_secs ?? 0) + video.currentTime;
+        void startPlaybackRef.current({
+          startSec: curAbs,
+          autoplay: !video.paused,
+          burnSubId: null,
+        });
+      }
+    };
+
+    video.addEventListener("webkitbeginfullscreen", onBegin);
+    video.addEventListener("webkitendfullscreen", onEnd);
+    return () => {
+      video.removeEventListener("webkitbeginfullscreen", onBegin);
+      video.removeEventListener("webkitendfullscreen", onEnd);
+    };
+  }, [clearNativeSubtitleTrack, item.id]);
+
+  // Keep native WebVTT <track> updated while inside iOS/Safari native video fullscreen
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (!isSystemVideoFs) {
+      clearNativeSubtitleTrack(video);
+      return;
+    }
+    const pri = localSubs.find((s) => s.id === primarySubId) ?? null;
+    const sec = localSubs.find((s) => s.id === secondarySubId) ?? null;
+    syncNativeSubtitleTrack(video, pri, sec, plan, subtitleOffsetMs, true);
+  }, [
+    clearNativeSubtitleTrack,
+    isSystemVideoFs,
+    localSubs,
+    plan,
+    primarySubId,
+    secondarySubId,
+    subtitleOffsetMs,
+    syncNativeSubtitleTrack,
+  ]);
+
   // Initial load: restore user preferences, smart-select subtitle, start playback, load trickplay
   useEffect(() => {
     const capturedVideo = videoRef.current;
@@ -919,6 +1206,10 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     userTouchedQualityRef.current = false;
     resetForNewItem();
     autoFallbackRef.current = false;
+    isSystemVideoFsRef.current = false;
+    setIsSystemVideoFs(false);
+    activeBurnSubIdRef.current = null;
+    setActiveBurnSubId(null);
 
     const cachedPrefs = qc.getQueryData<Record<string, unknown>>(["preferences"]);
     const cachedQuality = isValidQualityId(cachedPrefs?.qualityId) ? cachedPrefs.qualityId : null;
@@ -1123,6 +1414,14 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
   }, [item.height, item.width]);
 
   const exitFullscreen = useCallback(async () => {
+    const video = videoRef.current as WebkitVideoElement | null;
+    if (video?.webkitDisplayingFullscreen) {
+      try {
+        video.webkitExitFullscreen?.();
+      } catch {
+        // ignore
+      }
+    }
     if (getNativeFullscreenElement()) {
       await exitContainerFullscreen();
     }
@@ -1132,22 +1431,73 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
       // optional
     }
     wasNativeFsRef.current = false;
+    setIsOsContainerFs(false);
     setViewportFullscreen(false);
     setLandscapeRotation(0);
   }, [setLandscapeRotation, setViewportFullscreen]);
 
-  const enterFullscreen = useCallback(
+  // Custom Fullscreen (自制全屏):
+  // Always uses Prism's full-bleed viewport overlay (and forced 90° CSS landscape on portrait phones)
+  // without invoking OS fullscreen APIs, keeping custom controls, gestures, and client-side PGS/ASS/dual subs.
+  const enterCustomFullscreen = useCallback(
     async (forceRotateLandscape = false) => {
-      const root = fullscreenRootRef.current;
+      if (getNativeFullscreenElement()) {
+        wasNativeFsRef.current = false;
+        setIsOsContainerFs(false);
+        await exitContainerFullscreen();
+      }
       const wantLandscape = forceRotateLandscape || isLandscapeVideo();
+      setViewportFullscreen(true);
+      setLandscapeRotation(isPortraitViewport && wantLandscape ? 90 : 0);
+      scheduleHideControls();
+    },
+    [
+      isLandscapeVideo,
+      isPortraitViewport,
+      scheduleHideControls,
+      setLandscapeRotation,
+      setViewportFullscreen,
+    ]
+  );
 
-      // NEVER call video.webkitEnterFullscreen() so iOS never hijacks playback with its
-      // portrait-locked native AVPlayerViewController and always preserves our custom UI,
-      // forced landscape rotation, gestures, and ASS/PGS/dual subtitles.
-      if (root && canRequestContainerFullscreen(root)) {
+  const toggleCustomFullscreen = useCallback(async () => {
+    if (isCustomFullscreen) {
+      await exitFullscreen();
+    } else {
+      await enterCustomFullscreen(false);
+    }
+  }, [enterCustomFullscreen, exitFullscreen, isCustomFullscreen]);
+
+  // System Fullscreen (系统全屏):
+  // - Desktop / Android / iPadOS / macOS Safari: OS Fullscreen API on the player container so picture,
+  //   controls, and ALL subtitles (PGS/VobSub/ASS/SRT/dual) render identically with zero transcode.
+  // - iPhone Safari / iOS WebKit: synchronous `video.webkitEnterFullscreen()` (native AVPlayerViewController)
+  //   with HTTP WebVTT <track> for text/dual subs and seamless server burn-in HLS for PGS/VobSub/ASS.
+  const toggleSystemFullscreen = useCallback(() => {
+    const root = fullscreenRootRef.current;
+    const video = videoRef.current;
+
+    if (getNativeFullscreenElement()) {
+      void exitFullscreen();
+      return;
+    }
+
+    if (video && (video as WebkitVideoElement).webkitDisplayingFullscreen) {
+      try {
+        (video as WebkitVideoElement).webkitExitFullscreen?.();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    if (root && canRequestContainerFullscreen(root)) {
+      void (async () => {
         try {
+          const wantLandscape = isLandscapeVideo();
           await requestContainerFullscreen(root);
           wasNativeFsRef.current = true;
+          setIsOsContainerFs(true);
           setViewportFullscreen(true);
           let lockedLandscape = false;
           if (wantLandscape) {
@@ -1163,40 +1513,70 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
           const stillPortrait = window.innerHeight > window.innerWidth;
           setLandscapeRotation(!lockedLandscape && stillPortrait && wantLandscape ? 90 : 0);
           scheduleHideControls();
-          return;
         } catch {
-          // Fall through to full-bleed custom viewport fullscreen
+          await enterCustomFullscreen(false);
         }
+      })();
+      return;
+    }
+
+    if (video && canUseWebkitVideoFullscreen(video)) {
+      const st = usePlayerStore.getState();
+      const curPrimary = localSubs.find((s) => s.id === st.primarySubId) ?? null;
+      const curSecondary = localSubs.find((s) => s.id === st.secondarySubId) ?? null;
+      const needBurnIn = curPrimary ? needsServerBurnInForNativeFs(curPrimary.codec) : false;
+
+      if (st.viewportFullscreen) {
+        setViewportFullscreen(false);
+        setLandscapeRotation(0);
       }
 
-      // iPhone Safari / PWA: full-bleed custom `100lvh` viewport fullscreen + CSS 90deg landscape rotation
-      setViewportFullscreen(true);
-      setLandscapeRotation(isPortraitViewport && wantLandscape ? 90 : 0);
-      scheduleHideControls();
-    },
-    [
-      isLandscapeVideo,
-      isPortraitViewport,
-      scheduleHideControls,
-      setLandscapeRotation,
-      setViewportFullscreen,
-    ]
-  );
+      syncNativeSubtitleTrack(video, curPrimary, curSecondary, st.plan, st.subtitleOffsetMs, true);
 
-  const toggleFullscreen = useCallback(async () => {
-    if (viewportFullscreen || getNativeFullscreenElement()) {
-      await exitFullscreen();
-    } else {
-      await enterFullscreen(false);
+      try {
+        (video as WebkitVideoElement).webkitEnterFullscreen?.();
+      } catch {
+        clearNativeSubtitleTrack(video);
+        void enterCustomFullscreen(false);
+        return;
+      }
+
+      if (needBurnIn && curPrimary) {
+        const curAbs =
+          st.plan?.play_method === "direct_play"
+            ? video.currentTime
+            : (st.plan?.start_offset_secs ?? 0) + video.currentTime;
+        void startPlayback({
+          startSec: curAbs,
+          autoplay: true,
+          burnSubId: curPrimary.id,
+          burnSubOffsetMs: st.subtitleOffsetMs,
+          preserveNativeFs: true,
+        });
+      }
+      return;
     }
-  }, [enterFullscreen, exitFullscreen, viewportFullscreen]);
+
+    void enterCustomFullscreen(false);
+  }, [
+    clearNativeSubtitleTrack,
+    enterCustomFullscreen,
+    exitFullscreen,
+    isLandscapeVideo,
+    localSubs,
+    scheduleHideControls,
+    setLandscapeRotation,
+    setViewportFullscreen,
+    startPlayback,
+    syncNativeSubtitleTrack,
+  ]);
 
   // Dedicated Landscape Mode / Flip button:
-  // - When inline on portrait phone: enters rotated landscape fullscreen immediately
+  // - When inline on portrait phone: enters rotated landscape custom fullscreen immediately
   // - When already in rotated landscape fullscreen: flips 90° ↔ -90° (notch left vs right)
   const handleLandscapeButton = useCallback(() => {
     if (!viewportFullscreen) {
-      void enterFullscreen(true);
+      void enterCustomFullscreen(true);
       return;
     }
     if (effectiveRotation === 90) {
@@ -1209,7 +1589,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     scheduleHideControls();
   }, [
     effectiveRotation,
-    enterFullscreen,
+    enterCustomFullscreen,
     isPortraitViewport,
     scheduleHideControls,
     setLandscapeRotation,
@@ -1234,7 +1614,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
         seekToAbsolute(absoluteTimeSec + 10);
       } else if (e.key === "f") {
         e.preventDefault();
-        void toggleFullscreen();
+        toggleSystemFullscreen();
       } else if (e.key === "m") {
         e.preventDefault();
         const v = videoRef.current;
@@ -1261,7 +1641,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
     setSubtitleOffsetMs,
     showStats,
     subtitleOffsetMs,
-    toggleFullscreen,
+    toggleSystemFullscreen,
     togglePlay,
     viewportFullscreen,
   ]);
@@ -2200,7 +2580,7 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
             }}
             onDoubleClick={() => {
               if (Date.now() - lastTouchTimeRef.current < 500) return;
-              if (!locked && !activeDrawer) void toggleFullscreen();
+              if (!locked && !activeDrawer) toggleSystemFullscreen();
             }}
             onLoadedMetadata={(e) => {
               const v = e.currentTarget;
@@ -2302,18 +2682,20 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
             style={{ filter: brightness < 1 ? `brightness(${brightness})` : undefined }}
           />
 
-          {/* Unified Client-Side Subtitle Layer (ASS jassub WASM + Blu-ray PGS Canvas + Dual SRT/VTT) */}
-          <SubtitleOverlay
-            videoRef={videoRef}
-            itemId={item.id}
-            subtitles={localSubs}
-            primarySubId={primarySubId}
-            secondarySubId={secondarySubId}
-            absoluteTimeSec={absoluteTimeSec}
-            startOffsetSecs={plan?.play_method === "direct_play" ? 0 : startOffsetSecs}
-            offsetMs={subtitleOffsetMs}
-            stylePrefs={subtitleStyle}
-          />
+          {/* Unified Client-Side Subtitle Layer (hidden during native video fullscreen or server burn-in) */}
+          {!isSystemVideoFs && !activeBurnSubId && (
+            <SubtitleOverlay
+              videoRef={videoRef}
+              itemId={item.id}
+              subtitles={localSubs}
+              primarySubId={primarySubId}
+              secondarySubId={secondarySubId}
+              absoluteTimeSec={absoluteTimeSec}
+              startOffsetSecs={plan?.play_method === "direct_play" ? 0 : startOffsetSecs}
+              offsetMs={subtitleOffsetMs}
+              stylePrefs={subtitleStyle}
+            />
+          )}
 
           {/* Buffering spinner */}
           {buffering && !errorMessage && (
@@ -2840,27 +3222,67 @@ export function PrismPlayer({ detail, onSubtitleUploaded }: PrismPlayerProps) {
                       )}
                     </button>
 
-                    {/* Fullscreen (auto landscape on portrait mobile, never delegates to iOS native player) */}
+                    {/* Custom Fullscreen (自制全屏: viewport overlay / forced landscape on portrait mobile) */}
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        void toggleFullscreen();
+                        void toggleCustomFullscreen();
                       }}
-                      className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-200 transition hover:bg-white/15 hover:text-white"
+                      className={`flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-white/15 ${
+                        isCustomFullscreen
+                          ? "bg-white/15 text-indigo-300"
+                          : "text-zinc-200 hover:text-white"
+                      }`}
                       aria-label={
-                        viewportFullscreen ? t("player.exitFullscreen") : t("player.fullscreen")
+                        isCustomFullscreen
+                          ? t("player.exitCustomFullscreen")
+                          : t("player.customFullscreen")
                       }
                       title={
-                        viewportFullscreen ? t("player.exitFullscreen") : t("player.fullscreen")
+                        isCustomFullscreen
+                          ? t("player.exitCustomFullscreen")
+                          : t("player.customFullscreen")
                       }
                     >
-                      {viewportFullscreen ? (
-                        <Minimize className="h-[18px] w-[18px]" />
+                      {isCustomFullscreen ? (
+                        <Minimize2 className="h-[17px] w-[17px]" />
                       ) : (
-                        <Maximize className="h-[18px] w-[18px]" />
+                        <Maximize2 className="h-[17px] w-[17px]" />
                       )}
                     </button>
+
+                    {/* System Fullscreen (系统全屏: OS fullscreen on desktop/Android/iPad, native AVPlayer + synced/burned subtitles on iOS) */}
+                    {supportsSystemFs && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleSystemFullscreen();
+                        }}
+                        className={`flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-white/15 ${
+                          isSystemFullscreen
+                            ? "bg-white/15 text-indigo-300"
+                            : "text-zinc-200 hover:text-white"
+                        }`}
+                        aria-label={
+                          isSystemFullscreen
+                            ? t("player.exitSystemFullscreen")
+                            : t("player.systemFullscreen")
+                        }
+                        title={
+                          isSystemFullscreen
+                            ? t("player.exitSystemFullscreen")
+                            : t("player.systemFullscreen")
+                        }
+                      >
+                        {isSystemFullscreen ? (
+                          <Minimize className="h-[18px] w-[18px]" />
+                        ) : (
+                          <Maximize className="h-[18px] w-[18px]" />
+                        )}
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>

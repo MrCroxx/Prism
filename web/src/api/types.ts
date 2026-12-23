@@ -244,6 +244,8 @@ export interface ClientCapabilities {
   audio_stream_index?: number | null;
   start_time_secs?: number | null;
   force_transcode?: boolean;
+  burn_sub_id?: string | null;
+  burn_sub_offset_ms?: number | null;
 }
 
 export interface PlaybackDecision {

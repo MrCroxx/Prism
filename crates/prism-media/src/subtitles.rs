@@ -53,86 +53,98 @@ impl SubtitleExtractor {
         }
 
         let item_lock = self.lock_for_item(item_id).await;
-        let _guard = item_lock.lock().await;
+        let source_path = source_path.to_path_buf();
+        let cache_dir = cache_dir.to_path_buf();
+        let jobs = jobs.to_vec();
+        let requested_sub_id = requested_sub_id.to_string();
+        let requested_codec = requested_codec.to_string();
 
-        // Re-check after acquiring the per-item lock (another request may have just finished).
-        if req_dest.exists() {
-            return Ok((req_dest, req_ct));
-        }
+        // Run extraction on a detached Tokio task so an HTTP client disconnect/timeout never
+        // cancels single-pass extraction mid-file or leaves orphaned `.tmp.*` files behind.
+        tokio::spawn(async move {
+            let _guard = item_lock.lock_owned().await;
 
-        tokio::fs::create_dir_all(cache_dir).await?;
-
-        // Filter to all supported embedded tracks that aren't cached yet
-        let mut pending: Vec<(&SubtitleExtractJob, PathBuf, PathBuf, &'static str)> = Vec::new();
-        for job in jobs {
-            let (ext, out_codec, _, _) = subtitle_output_spec(&job.codec);
-            let dest = cache_dir.join(format!("{}.{ext}", job.sub_id));
-            if !dest.exists() {
-                let tmp = cache_dir.join(format!("{}.tmp.{ext}", job.sub_id));
-                pending.push((job, dest, tmp, out_codec));
+            // Re-check after acquiring the per-item lock (another request may have just finished).
+            if req_dest.exists() {
+                return Ok((req_dest, req_ct));
             }
-        }
 
-        if pending.len() > 1 {
-            let mut cmd = Command::new("ffmpeg");
-            cmd.args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-probesize",
-                "1000000",
-                "-analyzeduration",
-                "500000",
-                "-i",
-            ])
-            .arg(source_path);
+            tokio::fs::create_dir_all(&cache_dir).await?;
 
-            for (job, _, tmp, out_codec) in &pending {
+            // Filter to all supported embedded tracks that aren't cached yet
+            let mut pending: Vec<(&SubtitleExtractJob, PathBuf, PathBuf, &'static str)> = Vec::new();
+            for job in &jobs {
+                let (ext, out_codec, _, _) = subtitle_output_spec(&job.codec);
+                let dest = cache_dir.join(format!("{}.{ext}", job.sub_id));
+                if !dest.exists() {
+                    let tmp = cache_dir.join(format!("{}.tmp.{ext}", job.sub_id));
+                    pending.push((job, dest, tmp, out_codec));
+                }
+            }
+
+            if pending.len() > 1 {
+                let mut cmd = Command::new("ffmpeg");
                 cmd.args([
-                    "-vn",
-                    "-an",
-                    "-dn",
-                    "-map",
-                    &format!("0:{}", job.stream_index),
-                    "-c:s",
-                    out_codec,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-probesize",
+                    "1000000",
+                    "-analyzeduration",
+                    "500000",
+                    "-i",
                 ])
-                .arg(tmp);
-            }
+                .arg(&source_path);
 
-            let status = cmd
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+                for (job, _, tmp, out_codec) in &pending {
+                    cmd.args([
+                        "-vn",
+                        "-an",
+                        "-dn",
+                        "-map",
+                        &format!("0:{}", job.stream_index),
+                        "-c:s",
+                        out_codec,
+                    ])
+                    .arg(tmp);
+                }
 
-            if matches!(status, Ok(s) if s.success()) {
-                for (_, dest, tmp, _) in &pending {
-                    if tmp.exists() {
-                        let _ = tokio::fs::rename(tmp, dest).await;
+                let status = cmd
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+
+                if matches!(status, Ok(s) if s.success()) {
+                    for (_, dest, tmp, _) in &pending {
+                        if tmp.exists() {
+                            let _ = tokio::fs::rename(tmp, dest).await;
+                        }
+                    }
+                    if req_dest.exists() {
+                        return Ok((req_dest, req_ct));
+                    }
+                } else {
+                    for (_, _, tmp, _) in &pending {
+                        let _ = tokio::fs::remove_file(tmp).await;
                     }
                 }
-                if req_dest.exists() {
-                    return Ok((req_dest, req_ct));
-                }
-            } else {
-                for (_, _, tmp, _) in &pending {
-                    let _ = tokio::fs::remove_file(tmp).await;
-                }
             }
-        }
 
-        // Single-track extraction (also serves as clean fallback if another track in the MKV failed)
-        ensure_extracted_subtitle(
-            source_path,
-            cache_dir,
-            requested_sub_id,
-            requested_stream_index,
-            requested_codec,
-        )
+            // Single-track extraction (also serves as clean fallback if another track in the MKV failed)
+            ensure_extracted_subtitle(
+                &source_path,
+                &cache_dir,
+                &requested_sub_id,
+                requested_stream_index,
+                &requested_codec,
+            )
+            .await
+        })
         .await
+        .map_err(|e| PrismError::Internal(format!("subtitle extraction task failed: {e}")))?
     }
 }
 
@@ -560,6 +572,26 @@ struct VttCue {
 /// shifting all cue timestamps by `offset_ms` (e.g. for HLS `start_offset_secs` or user delay).
 /// Used so iOS native fullscreen (`video.webkitEnterFullscreen()`) renders `<track>` subtitles natively.
 pub fn convert_subtitle_to_webvtt(raw: &str, codec: &str, offset_ms: i64) -> String {
+    let cues = parse_any_text_cues(raw, codec, offset_ms);
+    format_cues_as_webvtt(cues)
+}
+
+/// Merges primary and secondary text subtitles into a single WebVTT stream so native system
+/// fullscreen (`<track>`) can render dual subtitles simultaneously.
+pub fn merge_subtitles_to_webvtt(
+    primary_raw: &str,
+    primary_codec: &str,
+    secondary_raw: &str,
+    secondary_codec: &str,
+    offset_ms: i64,
+) -> String {
+    let mut cues = parse_any_text_cues(primary_raw, primary_codec, offset_ms);
+    cues.extend(parse_any_text_cues(secondary_raw, secondary_codec, offset_ms));
+    cues.sort_by_key(|c| (c.start_ms, c.end_ms));
+    format_cues_as_webvtt(cues)
+}
+
+fn parse_any_text_cues(raw: &str, codec: &str, offset_ms: i64) -> Vec<VttCue> {
     let cleaned = raw.trim_start_matches('\u{feff}');
     let codec_lower = codec.to_lowercase();
     let is_ass = matches!(codec_lower.as_str(), "ass" | "ssa")
@@ -592,8 +624,11 @@ pub fn convert_subtitle_to_webvtt(raw: &str, codec: &str, offset_ms: i64) -> Str
     });
 
     cues.sort_by_key(|c| (c.start_ms, c.end_ms));
+    cues
+}
 
-    let mut out = String::with_capacity(cleaned.len().min(65536) + 64);
+fn format_cues_as_webvtt(cues: Vec<VttCue>) -> String {
+    let mut out = String::with_capacity(cues.len().saturating_mul(48) + 64);
     out.push_str("WEBVTT\n\n");
     for cue in cues {
         out.push_str(&format_vtt_ts(cue.start_ms));
@@ -1032,5 +1067,15 @@ mod tests {
         // Request window [120, 260]: window_lo=110 hits ds115 -> walks back to ds100 (epoch start), includes ds250, excludes ds10 and ds500
         let sliced = slice_pgs_sup_window(&sup, 120.0, 260.0);
         assert_eq!(sliced.len(), ds100.len() + ds115.len() + ds250.len());
+    }
+
+    #[test]
+    fn merges_primary_and_secondary_subtitles_into_single_webvtt() {
+        let primary = "1\n00:00:05,000 --> 00:00:08,000\n你好世界\n";
+        let secondary = "1\n00:00:05,500 --> 00:00:08,500\nHello World\n";
+        let merged = merge_subtitles_to_webvtt(primary, "srt", secondary, "srt", -1000);
+        assert!(merged.starts_with("WEBVTT\n\n"));
+        assert!(merged.contains("00:00:04.000 --> 00:00:07.000\n你好世界"));
+        assert!(merged.contains("00:00:04.500 --> 00:00:07.500\nHello World"));
     }
 }

@@ -26,6 +26,10 @@ pub struct ClientCapabilities {
     pub start_time_secs: Option<f64>,
     #[serde(default)]
     pub force_transcode: bool,
+    #[serde(default)]
+    pub burn_sub_id: Option<String>,
+    #[serde(default)]
+    pub burn_sub_offset_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -220,7 +224,17 @@ pub fn decide_playback(
         reasons.push("Selected alternate audio track".to_string());
     }
 
+    let has_burn_sub = caps
+        .burn_sub_id
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if has_burn_sub {
+        reasons.push("Subtitle burn-in enabled for system fullscreen".to_string());
+    }
+
     let video_needs_transcode = caps.force_transcode
+        || has_burn_sub
         || !video_codec_ok
         || hdr_tonemap
         || height_exceeded
@@ -454,6 +468,8 @@ mod tests {
             audio_stream_index: None,
             start_time_secs: None,
             force_transcode: false,
+            burn_sub_id: None,
+            burn_sub_offset_ms: None,
         }
     }
 
@@ -541,5 +557,16 @@ mod tests {
         let dec_p5 = decide_playback(&detail, &chrome_hdr, &sample_hw());
         assert_eq!(dec_p5.play_method, PlayMethod::Transcode);
         assert!(dec_p5.hdr_tonemap);
+    }
+
+    #[test]
+    fn burn_sub_id_forces_transcode_even_for_direct_streamable_video() {
+        let detail = sample_detail("h264", Some("yuv420p"), Some("High"));
+        let mut caps = ios_caps();
+        caps.burn_sub_id = Some("sub-pgs-1".to_string());
+
+        let dec = decide_playback(&detail, &caps, &sample_hw());
+        assert_eq!(dec.play_method, PlayMethod::Transcode);
+        assert!(!dec.video_copy);
     }
 }

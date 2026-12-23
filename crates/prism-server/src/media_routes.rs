@@ -14,8 +14,9 @@ use prism_core::PrismError;
 use prism_media::{
     build_vobsub_bundle, convert_subtitle_to_webvtt, decide_playback, decode_subtitle_text,
     ensure_extracted_fonts, ensure_trickplay, extract_subtitle_window, find_companion_idx,
-    find_system_cjk_font, slice_pgs_sup_window, subtitle_output_spec, trickplay_sprite_path,
-    ClientCapabilities, PlayMethod, PlaybackDecision, SubtitleExtractJob, TrickplayManifest,
+    find_system_cjk_font, merge_subtitles_to_webvtt, slice_pgs_sup_window, subtitle_output_spec,
+    trickplay_sprite_path, BurnSubtitleSpec, ClientCapabilities, PlayMethod, PlaybackDecision,
+    SubtitleExtractJob, TrickplayManifest,
 };
 use prism_metadata::providers::{search_bangumi, search_tmdb, ProviderConfig};
 use serde::{Deserialize, Serialize};
@@ -122,15 +123,35 @@ async fn plan_playback(
         }));
     }
 
+    let source_buf = PathBuf::from(&source_path);
+    let burn_sub = if let Some(ref burn_id) = caps.burn_sub_id {
+        if !burn_id.trim().is_empty() {
+            resolve_burn_subtitle(
+                &state,
+                &user,
+                &item_id,
+                &source_buf,
+                burn_id.trim(),
+                caps.burn_sub_offset_ms.unwrap_or(0),
+            )
+            .await?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let started = state
         .transcoder
         .start_session(
             user.id.clone(),
             item_id.clone(),
-            &PathBuf::from(source_path),
+            &source_buf,
             start_offset,
             decision.clone(),
             &hw,
+            burn_sub,
         )
         .await?;
 
@@ -140,6 +161,109 @@ async fn plan_playback(
         session_id: Some(started.session_id),
         start_offset_secs: started.start_offset_secs,
         decision,
+    }))
+}
+
+async fn resolve_burn_subtitle(
+    state: &AppState,
+    user: &prism_core::models::User,
+    item_id: &str,
+    source_path: &PathBuf,
+    sub_id: &str,
+    offset_ms: i64,
+) -> ApiResult<Option<BurnSubtitleSpec>> {
+    let (_, track, file_path) = state.db.get_subtitle_for_user(user, sub_id).await?;
+    if track.media_item_id != item_id {
+        return Err(ApiError(PrismError::BadRequest(
+            "subtitle track does not belong to this media item".to_string(),
+        )));
+    }
+
+    let codec_lower = track.codec.to_lowercase();
+    let is_bitmap = matches!(
+        codec_lower.as_str(),
+        "hdmv_pgs_subtitle" | "pgssub" | "sup" | "dvd_subtitle" | "vobsub"
+    );
+
+    if is_bitmap {
+        if track.source == "embedded" {
+            let stream_index = track.stream_index.ok_or_else(|| {
+                ApiError(PrismError::Internal(
+                    "embedded subtitle missing stream_index".to_string(),
+                ))
+            })?;
+            return Ok(Some(BurnSubtitleSpec::BitmapEmbedded {
+                stream_index,
+                offset_ms,
+            }));
+        }
+        let raw_path = PathBuf::from(file_path.ok_or_else(|| {
+            ApiError(PrismError::NotFound("subtitle path missing".to_string()))
+        })?);
+        let input_path = if codec_lower == "vobsub" {
+            find_companion_idx(&raw_path).unwrap_or(raw_path)
+        } else {
+            raw_path
+        };
+        return Ok(Some(BurnSubtitleSpec::BitmapExternal {
+            path: input_path,
+            offset_ms,
+        }));
+    }
+
+    // Text subtitle (ASS/SSA/SRT/VTT)
+    let sub_path = if track.source == "embedded" {
+        let stream_index = track.stream_index.ok_or_else(|| {
+            ApiError(PrismError::Internal(
+                "embedded subtitle missing stream_index".to_string(),
+            ))
+        })?;
+        let jobs: Vec<SubtitleExtractJob> = state
+            .db
+            .list_embedded_subtitles_for_item(item_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|t| {
+                Some(SubtitleExtractJob {
+                    sub_id: t.id,
+                    stream_index: t.stream_index?,
+                    codec: t.codec,
+                })
+            })
+            .collect();
+        let (p, _) = state
+            .subtitles
+            .ensure_extracted_all(
+                item_id,
+                source_path,
+                &state.config.subtitles_dir().join(item_id),
+                &jobs,
+                &track.id,
+                stream_index,
+                &track.codec,
+            )
+            .await?;
+        p
+    } else {
+        PathBuf::from(file_path.ok_or_else(|| {
+            ApiError(PrismError::NotFound("subtitle path missing".to_string()))
+        })?)
+    };
+
+    if codec_lower == "ass" || codec_lower == "ssa" {
+        let _ = ensure_extracted_fonts(source_path, &state.config.fonts_dir(), item_id).await;
+        let fonts_dir = state.config.fonts_dir().join(item_id);
+        return Ok(Some(BurnSubtitleSpec::TextAss {
+            path: sub_path,
+            fonts_dir: fonts_dir.is_dir().then_some(fonts_dir),
+            offset_ms,
+        }));
+    }
+
+    Ok(Some(BurnSubtitleSpec::TextSrtVtt {
+        path: sub_path,
+        offset_ms,
     }))
 }
 
@@ -207,6 +331,7 @@ const HEADER_SUB_COMPLETE: HeaderName = HeaderName::from_static("x-prism-subtitl
 struct SubtitleQuery {
     format: Option<String>,
     offset_ms: Option<i64>,
+    secondary_id: Option<String>,
     window_start: Option<f64>,
     window_secs: Option<f64>,
 }
@@ -414,8 +539,75 @@ async fn get_subtitle_content(
     if !is_bitmap_sub {
         let decoded = decode_subtitle_text(&bytes, track.language.as_deref());
         if want_vtt {
-            let vtt =
-                convert_subtitle_to_webvtt(&decoded, &track.codec, query.offset_ms.unwrap_or(0));
+            let offset_ms = query.offset_ms.unwrap_or(0);
+            let vtt = if let Some(sec_id) = query
+                .secondary_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != sub_id)
+            {
+                if let Ok((sec_src, sec_track, sec_fp)) =
+                    state.db.get_subtitle_for_user(&user, sec_id).await
+                {
+                    let sec_path = if sec_track.source == "embedded" {
+                        if let Some(si) = sec_track.stream_index {
+                            let jobs: Vec<SubtitleExtractJob> = state
+                                .db
+                                .list_embedded_subtitles_for_item(&sec_track.media_item_id)
+                                .await
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter_map(|t| {
+                                    Some(SubtitleExtractJob {
+                                        sub_id: t.id,
+                                        stream_index: t.stream_index?,
+                                        codec: t.codec,
+                                    })
+                                })
+                                .collect();
+                            state
+                                .subtitles
+                                .ensure_extracted_all(
+                                    &sec_track.media_item_id,
+                                    &PathBuf::from(sec_src),
+                                    &state.config.subtitles_dir().join(&sec_track.media_item_id),
+                                    &jobs,
+                                    &sec_track.id,
+                                    si,
+                                    &sec_track.codec,
+                                )
+                                .await
+                                .ok()
+                                .map(|(p, _)| p)
+                        } else {
+                            None
+                        }
+                    } else {
+                        sec_fp.map(PathBuf::from)
+                    };
+                    if let Some(sp) = sec_path {
+                        if let Ok(sec_bytes) = tokio::fs::read(&sp).await {
+                            let sec_decoded =
+                                decode_subtitle_text(&sec_bytes, sec_track.language.as_deref());
+                            merge_subtitles_to_webvtt(
+                                &decoded,
+                                &track.codec,
+                                &sec_decoded,
+                                &sec_track.codec,
+                                offset_ms,
+                            )
+                        } else {
+                            convert_subtitle_to_webvtt(&decoded, &track.codec, offset_ms)
+                        }
+                    } else {
+                        convert_subtitle_to_webvtt(&decoded, &track.codec, offset_ms)
+                    }
+                } else {
+                    convert_subtitle_to_webvtt(&decoded, &track.codec, offset_ms)
+                }
+            } else {
+                convert_subtitle_to_webvtt(&decoded, &track.codec, offset_ms)
+            };
             let mut resp = vtt.into_response();
             resp.headers_mut().insert(
                 CONTENT_TYPE,

@@ -50,6 +50,25 @@ pub struct TranscodeManager {
     sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
 }
 
+/// Server-side subtitle burn-in specification used when entering OS System Fullscreen
+/// (`video.webkitEnterFullscreen()`) on tracks that native AVPlayer cannot render natively
+/// (Blu-ray PGS, DVD VobSub, styled ASS/SSA).
+#[derive(Debug, Clone)]
+pub enum BurnSubtitleSpec {
+    /// Embedded Blu-ray PGS or DVD VobSub stream inside the source container (`0:<stream_index>`).
+    BitmapEmbedded { stream_index: i32, offset_ms: i64 },
+    /// External `.sup` or VobSub `.idx` file passed as second input (`1:s:0`).
+    BitmapExternal { path: PathBuf, offset_ms: i64 },
+    /// ASS/SSA subtitle file rendered via libass (`ass=` filter + optional fonts directory).
+    TextAss {
+        path: PathBuf,
+        fonts_dir: Option<PathBuf>,
+        offset_ms: i64,
+    },
+    /// Plain text subtitle file (`.srt`/`.vtt`) rendered via `subtitles=` filter.
+    TextSrtVtt { path: PathBuf, offset_ms: i64 },
+}
+
 /// Result of starting an on-demand HLS transcode / remux session.
 pub struct StartedSession {
     pub session_id: String,
@@ -99,6 +118,7 @@ impl TranscodeManager {
         start_offset_secs: f64,
         decision: PlaybackDecision,
         hw: &HardwareProfile,
+        burn_sub: Option<BurnSubtitleSpec>,
     ) -> Result<StartedSession> {
         let session_id = Uuid::new_v4().to_string();
         let work_dir = self.cache_root.join(&session_id);
@@ -138,6 +158,7 @@ impl TranscodeManager {
             copy_start_anchor_secs,
             &decision,
             hw,
+            burn_sub.as_ref(),
             &playlist_path,
             &segment_pattern,
         );
@@ -147,6 +168,7 @@ impl TranscodeManager {
             method = ?decision.play_method,
             backend = ?decision.hw_backend,
             video_copy = decision.video_copy,
+            burn_sub = burn_sub.is_some(),
             requested_start_secs = start_offset_secs,
             actual_start_secs = actual_start_offset_secs,
             copy_anchor_secs = ?copy_start_anchor_secs,
@@ -728,12 +750,109 @@ fn parse_framecrc_first_timestamp(stdout: &str) -> Option<f64> {
     None
 }
 
+fn escape_ffmpeg_filter_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' | ':' | '\'' | '[' | ']' | ',' | ';' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn build_text_burn_filter(burn_sub: &BurnSubtitleSpec, effective_seek_secs: f64) -> Option<String> {
+    match burn_sub {
+        BurnSubtitleSpec::TextAss {
+            path,
+            fonts_dir,
+            offset_ms,
+        } => {
+            let escaped_path = escape_ffmpeg_filter_path(path);
+            let mut ass_filter = format!("ass=filename='{escaped_path}'");
+            if let Some(fd) = fonts_dir {
+                let escaped_fd = escape_ffmpeg_filter_path(fd);
+                ass_filter.push_str(&format!(":fontsdir='{escaped_fd}'"));
+            }
+            let shift_secs = effective_seek_secs + (*offset_ms as f64 / 1000.0);
+            if shift_secs.abs() > 0.001 {
+                Some(format!(
+                    "setpts=PTS+({shift_secs:.3})/TB,{ass_filter},setpts=PTS-STARTPTS"
+                ))
+            } else {
+                Some(ass_filter)
+            }
+        }
+        BurnSubtitleSpec::TextSrtVtt { path, offset_ms } => {
+            let escaped_path = escape_ffmpeg_filter_path(path);
+            let sub_filter = format!("subtitles=filename='{escaped_path}'");
+            let shift_secs = effective_seek_secs + (*offset_ms as f64 / 1000.0);
+            if shift_secs.abs() > 0.001 {
+                Some(format!(
+                    "setpts=PTS+({shift_secs:.3})/TB,{sub_filter},setpts=PTS-STARTPTS"
+                ))
+            } else {
+                Some(sub_filter)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn build_bitmap_burn_filter_complex(
+    base_sw_vf: Option<String>,
+    burn_sub: &BurnSubtitleSpec,
+    vaapi_upload: bool,
+) -> Option<String> {
+    let (sub_ref, offset_ms) = match burn_sub {
+        BurnSubtitleSpec::BitmapEmbedded {
+            stream_index,
+            offset_ms,
+        } => (format!("[0:{stream_index}]"), *offset_ms),
+        BurnSubtitleSpec::BitmapExternal { offset_ms, .. } => ("[1:s:0]".to_string(), *offset_ms),
+        _ => return None,
+    };
+
+    // Pad cinema-cropped videos (e.g. 1920x784) to 16:9 before overlaying 1920x1080 Blu-ray PGS
+    // so bottom-positioned subtitles sit cleanly in their exact native Blu-ray placement.
+    let pad_16_9 = "pad=iw:max(ih\\,trunc(iw*9/16/2)*2):(ow-iw)/2:(oh-ih)/2:black";
+    let base_chain = match base_sw_vf {
+        Some(vf) => format!("[0:v:0]{vf},{pad_16_9}[base]"),
+        None => format!("[0:v:0]format=yuv420p,{pad_16_9}[base]"),
+    };
+
+    let (sub_ts_chain, sub_in_label) = if offset_ms != 0 {
+        let offset_secs = offset_ms as f64 / 1000.0;
+        (
+            format!("{sub_ref}setpts=PTS-({offset_secs:.3})/TB[sub_ts];"),
+            "[sub_ts]",
+        )
+    } else {
+        (String::new(), sub_ref.as_str())
+    };
+
+    let suffix = if vaapi_upload {
+        ",format=nv12,hwupload"
+    } else {
+        ""
+    };
+
+    Some(format!(
+        "{base_chain};{sub_ts_chain}{sub_in_label}[base]scale2ref=w=iw:h=ih:force_original_aspect_ratio=decrease[sub_s][base2];[base2][sub_s]overlay=(W-w)/2:(H-h)/2:eof_action=pass{suffix}[v]"
+    ))
+}
+
 fn build_ffmpeg_hls_args(
     source_path: &Path,
     effective_seek_secs: f64,
     copy_start_anchor_secs: Option<f64>,
     decision: &PlaybackDecision,
     hw: &HardwareProfile,
+    burn_sub: Option<&BurnSubtitleSpec>,
     playlist_path: &Path,
     segment_pattern: &Path,
 ) -> Vec<String> {
@@ -750,12 +869,13 @@ fn build_ffmpeg_hls_args(
         .find(|b| b.backend == HwBackend::Vaapi)
         .map(|b| b.hdr_tonemap)
         .unwrap_or(false);
-    let vaapi_sw_tonemap =
-        decision.hw_backend == HwBackend::Vaapi && decision.hdr_tonemap && !vaapi_has_hw_tonemap;
+    let has_burn_sub = !decision.video_copy && burn_sub.is_some();
+    let vaapi_sw_pipeline = decision.hw_backend == HwBackend::Vaapi
+        && ((decision.hdr_tonemap && !vaapi_has_hw_tonemap) || has_burn_sub);
 
     // Hardware input initialization & filter threading when transcoding video
     if !decision.video_copy {
-        if decision.hdr_tonemap {
+        if decision.hdr_tonemap || has_burn_sub {
             let filter_threads = hw.cpu_threads.clamp(2, 16);
             args.extend(["-filter_threads".into(), filter_threads.to_string()]);
         }
@@ -767,7 +887,7 @@ fn build_ffmpeg_hls_args(
             HwBackend::Vaapi => {
                 if let Some(ref dev) = hw.active_device {
                     args.extend(["-vaapi_device".into(), dev.clone()]);
-                    if !vaapi_sw_tonemap {
+                    if !vaapi_sw_pipeline {
                         args.extend([
                             "-hwaccel".into(),
                             "vaapi".into(),
@@ -793,14 +913,61 @@ fn build_ffmpeg_hls_args(
 
     args.extend(["-i".into(), source_path.to_string_lossy().to_string()]);
 
-    // Stream mapping: first video stream + selected audio stream (no embedded subs in HLS video stream)
-    args.extend(["-map".into(), "0:v:0".into()]);
+    // External bitmap subtitle (.sup / .idx) is passed as second input with matching `-ss`
+    if !decision.video_copy {
+        if let Some(BurnSubtitleSpec::BitmapExternal { path, .. }) = burn_sub {
+            if effective_seek_secs > 0.0 {
+                args.extend(["-ss".into(), format!("{effective_seek_secs:.3}")]);
+            }
+            args.extend(["-i".into(), path.to_string_lossy().to_string()]);
+        }
+    }
+
+    let is_bitmap_burn = !decision.video_copy
+        && matches!(
+            burn_sub,
+            Some(BurnSubtitleSpec::BitmapEmbedded { .. } | BurnSubtitleSpec::BitmapExternal { .. })
+        );
+
+    let eff_out_h = decision
+        .effective_output_height
+        .or(decision.target_height)
+        .unwrap_or(1080);
+
+    // Build bitmap burn-in filter_complex upfront so `-map [v]` can reference it cleanly
+    if is_bitmap_burn {
+        if let Some(fc) = build_bitmap_burn_filter_complex(
+            build_sw_video_filter(decision, eff_out_h),
+            burn_sub.unwrap(),
+            vaapi_sw_pipeline,
+        ) {
+            args.extend(["-filter_complex".into(), fc]);
+            args.extend(["-map".into(), "[v]".into()]);
+        } else {
+            args.extend(["-map".into(), "0:v:0".into()]);
+        }
+    } else {
+        args.extend(["-map".into(), "0:v:0".into()]);
+    }
+
     if let Some(audio_idx) = decision.selected_audio_stream {
         args.extend(["-map".into(), format!("0:{audio_idx}")]);
     } else {
         args.extend(["-map".into(), "0:a:0?".into()]);
     }
     args.push("-sn".into());
+
+    // Helper: combine SW video filter with optional text subtitle burn-in filter (`ass=`/`subtitles=`)
+    let sw_vf_with_text_burn = || -> Option<String> {
+        let base = build_sw_video_filter(decision, eff_out_h);
+        let text_burn = burn_sub.and_then(|b| build_text_burn_filter(b, effective_seek_secs));
+        match (base, text_burn) {
+            (Some(b), Some(t)) => Some(format!("{b},{t}")),
+            (Some(b), None) => Some(b),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        }
+    };
 
     // Video encoding / copy
     if decision.video_copy {
@@ -810,10 +977,6 @@ fn build_ffmpeg_hls_args(
             args.extend(["-tag:v".into(), "hvc1".into()]);
         }
     } else {
-        let eff_out_h = decision
-            .effective_output_height
-            .or(decision.target_height)
-            .unwrap_or(1080);
         // `None` means "原画" (Original / uncapped): run pure unconstrained CRF/CQ without any
         // VBV bitrate cap. `Some(bps)` enforces the selected quality tier's max bitrate ceiling.
         let cap_bitrate_k = decision
@@ -822,8 +985,10 @@ fn build_ffmpeg_hls_args(
 
         match decision.hw_backend {
             HwBackend::Nvenc => {
-                if let Some(vf) = build_sw_video_filter(decision, eff_out_h) {
-                    args.extend(["-vf".into(), vf]);
+                if !is_bitmap_burn {
+                    if let Some(vf) = sw_vf_with_text_burn() {
+                        args.extend(["-vf".into(), vf]);
+                    }
                 }
                 let enc = if decision.target_video_codec == "hevc" {
                     "hevc_nvenc"
@@ -869,8 +1034,11 @@ fn build_ffmpeg_hls_args(
                 }
             }
             HwBackend::Vaapi => {
-                let vf = if decision.hdr_tonemap {
-                    if vaapi_has_hw_tonemap {
+                if !is_bitmap_burn {
+                    let vf = if vaapi_sw_pipeline {
+                        let sw = sw_vf_with_text_burn().unwrap_or_else(|| "format=nv12".into());
+                        format!("{sw},format=nv12,hwupload")
+                    } else if decision.hdr_tonemap {
                         if let Some(h) = decision.target_height {
                             format!(
                                 "scale_vaapi=w=-2:h={h},tonemap_vaapi=format=nv12:m=bt709:p=bt709:t=bt709"
@@ -878,18 +1046,13 @@ fn build_ffmpeg_hls_args(
                         } else {
                             "tonemap_vaapi=format=nv12:m=bt709:p=bt709:t=bt709".into()
                         }
+                    } else if let Some(h) = decision.target_height {
+                        format!("scale_vaapi=w=-2:h={h}:format=nv12")
                     } else {
-                        // Fallback to software Mobius tone-mapping then upload to VA-API surface
-                        let sw = build_sw_video_filter(decision, eff_out_h)
-                            .unwrap_or_else(|| "format=nv12".into());
-                        format!("{sw},format=nv12,hwupload")
-                    }
-                } else if let Some(h) = decision.target_height {
-                    format!("scale_vaapi=w=-2:h={h}:format=nv12")
-                } else {
-                    "scale_vaapi=format=nv12".into()
-                };
-                args.extend(["-vf".into(), vf]);
+                        "scale_vaapi=format=nv12".into()
+                    };
+                    args.extend(["-vf".into(), vf]);
+                }
                 let enc = if decision.target_video_codec == "hevc" {
                     "hevc_vaapi"
                 } else {
@@ -918,8 +1081,10 @@ fn build_ffmpeg_hls_args(
                 }
             }
             HwBackend::VideoToolbox => {
-                if let Some(vf) = build_sw_video_filter(decision, eff_out_h) {
-                    args.extend(["-vf".into(), vf]);
+                if !is_bitmap_burn {
+                    if let Some(vf) = sw_vf_with_text_burn() {
+                        args.extend(["-vf".into(), vf]);
+                    }
                 }
                 let enc = if decision.target_video_codec == "hevc" {
                     "hevc_videotoolbox"
@@ -946,8 +1111,10 @@ fn build_ffmpeg_hls_args(
                 }
             }
             HwBackend::Cpu | HwBackend::Qsv => {
-                if let Some(vf) = build_sw_video_filter(decision, eff_out_h) {
-                    args.extend(["-vf".into(), vf]);
+                if !is_bitmap_burn {
+                    if let Some(vf) = sw_vf_with_text_burn() {
+                        args.extend(["-vf".into(), vf]);
+                    }
                 }
                 let threads = hw.cpu_threads.clamp(2, 16);
                 let preset = if eff_out_h > 1200 {
@@ -1144,6 +1311,7 @@ mod tests {
             None,
             &dec,
             &hw,
+            None,
             Path::new("/cache/index.m3u8"),
             Path::new("/cache/seg_%05d.m4s"),
         );
@@ -1177,6 +1345,7 @@ mod tests {
             None,
             &dec,
             &hw,
+            None,
             Path::new("/cache/index.m3u8"),
             Path::new("/cache/seg_%05d.m4s"),
         );
@@ -1230,6 +1399,7 @@ mod tests {
             None,
             &dec,
             &hw,
+            None,
             Path::new("/cache/index.m3u8"),
             Path::new("/cache/seg_%05d.m4s"),
         );
@@ -1256,6 +1426,7 @@ mod tests {
             None,
             &dec,
             &hw,
+            None,
             Path::new("/cache/index.m3u8"),
             Path::new("/cache/seg_%05d.m4s"),
         );
@@ -1297,6 +1468,7 @@ mod tests {
             Some(2233.190),
             &dec,
             &hw,
+            None,
             Path::new("/cache/index.m3u8"),
             Path::new("/cache/seg_%05d.m4s"),
         );
@@ -1330,6 +1502,7 @@ mod tests {
             Some(10.0),
             &copy_both,
             &hw,
+            None,
             Path::new("/cache/index.m3u8"),
             Path::new("/cache/seg_%05d.m4s"),
         );
@@ -1349,6 +1522,7 @@ mod tests {
             None,
             &trans,
             &hw,
+            None,
             Path::new("/cache/index.m3u8"),
             Path::new("/cache/seg_%05d.m4s"),
         );
@@ -1358,5 +1532,64 @@ mod tests {
             .windows(2)
             .any(|w| w == ["-af", "aresample=48000,aresample=async=1:first_pts=0"]));
         assert!(!args_trans.iter().any(|a| a == "-copyts"));
+    }
+
+    #[test]
+    fn burn_in_pgs_uses_pad_scale2ref_overlay_filter_complex() {
+        let dec = sample_transcode_decision();
+        let hw = sample_hw(16, HwBackend::Cpu);
+        let burn = BurnSubtitleSpec::BitmapEmbedded {
+            stream_index: 3,
+            offset_ms: 500,
+        };
+        let args = build_ffmpeg_hls_args(
+            Path::new("/media/bluray.mkv"),
+            1800.0,
+            None,
+            &dec,
+            &hw,
+            Some(&burn),
+            Path::new("/cache/index.m3u8"),
+            Path::new("/cache/seg_%05d.m4s"),
+        );
+
+        let fc_idx = args.iter().position(|a| a == "-filter_complex").unwrap();
+        let fc = &args[fc_idx + 1];
+        assert!(fc.contains("pad=iw:max(ih\\,trunc(iw*9/16/2)*2):(ow-iw)/2:(oh-ih)/2:black"));
+        assert!(fc.contains("[0:3]setpts=PTS-(0.500)/TB[sub_ts];"));
+        assert!(fc.contains("scale2ref=w=iw:h=ih:force_original_aspect_ratio=decrease"));
+        assert!(fc.contains("overlay=(W-w)/2:(H-h)/2:eof_action=pass[v]"));
+        assert!(args.windows(2).any(|w| w == ["-map", "[v]"]));
+        assert!(!args.iter().any(|a| a == "-vf"));
+    }
+
+    #[test]
+    fn burn_in_ass_applies_seek_timestamp_shift_and_fontsdir_and_vaapi_upload() {
+        let mut dec = sample_transcode_decision();
+        dec.hw_backend = HwBackend::Vaapi;
+        let hw = sample_hw(16, HwBackend::Vaapi);
+        let burn = BurnSubtitleSpec::TextAss {
+            path: PathBuf::from("/cache/subs/ep1.ass"),
+            fonts_dir: Some(PathBuf::from("/cache/fonts/item1")),
+            offset_ms: -250,
+        };
+        let args = build_ffmpeg_hls_args(
+            Path::new("/media/anime.mkv"),
+            1800.0,
+            None,
+            &dec,
+            &hw,
+            Some(&burn),
+            Path::new("/cache/index.m3u8"),
+            Path::new("/cache/seg_%05d.m4s"),
+        );
+
+        assert!(!args.iter().any(|a| a == "-hwaccel_output_format"));
+        let vf_idx = args.iter().position(|a| a == "-vf").unwrap();
+        let vf = &args[vf_idx + 1];
+        assert!(vf.contains("setpts=PTS+(1799.750)/TB"));
+        assert!(vf.contains("ass=filename='/cache/subs/ep1.ass':fontsdir='/cache/fonts/item1'"));
+        assert!(vf.contains("setpts=PTS-STARTPTS"));
+        assert!(vf.ends_with(",format=nv12,hwupload"));
     }
 }
