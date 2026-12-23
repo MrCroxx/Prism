@@ -12,12 +12,61 @@ export interface PgsObjectBitmap {
   rgba: Uint8ClampedArray;
 }
 
+interface LazyPgsObjectSpec {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rle: Uint8Array[];
+}
+
 export interface PgsCueFrame {
   startSec: number;
   endSec: number;
   videoWidth: number;
   videoHeight: number;
+  /** Pre-decoded bitmaps (used by VobSub) — PGS leaves this empty and decodes lazily on demand. */
   objects: PgsObjectBitmap[];
+  /** Lightweight lazy RLE references for PGS frames (avoids allocating hundreds of MB upfront). */
+  lazyPgs?: {
+    palette: Uint8ClampedArray;
+    specs: LazyPgsObjectSpec[];
+  };
+}
+
+// Small bounded LRU cache of decoded RGBA bitmaps so scrubbing/pausing is instant while
+// keeping total bitmap RAM under a few MB even on 50 MB / 3000-frame Blu-ray PGS tracks.
+const MAX_DECODED_PGS_CACHE = 12;
+const decodedPgsCache = new Map<PgsCueFrame, PgsObjectBitmap[]>();
+
+export function resolvePgsFrameBitmaps(frame: PgsCueFrame): PgsObjectBitmap[] {
+  if (!frame.lazyPgs) return frame.objects;
+  const cached = decodedPgsCache.get(frame);
+  if (cached) {
+    // Refresh LRU order
+    decodedPgsCache.delete(frame);
+    decodedPgsCache.set(frame, cached);
+    return cached;
+  }
+
+  const { palette, specs } = frame.lazyPgs;
+  const bitmaps: PgsObjectBitmap[] = [];
+  for (const s of specs) {
+    bitmaps.push({
+      x: s.x,
+      y: s.y,
+      width: s.width,
+      height: s.height,
+      rgba: decodePgsRle(s.rle, s.width, s.height, palette),
+    });
+  }
+
+  decodedPgsCache.set(frame, bitmaps);
+  if (decodedPgsCache.size > MAX_DECODED_PGS_CACHE) {
+    const oldestKey = decodedPgsCache.keys().next().value;
+    if (oldestKey) decodedPgsCache.delete(oldestKey);
+  }
+  return bitmaps;
 }
 
 interface RawCompositionObject {
@@ -43,6 +92,7 @@ export function parsePgsSup(buffer: ArrayBuffer): PgsCueFrame[] {
   let currentPtsSec = 0;
   let compObjects: RawCompositionObject[] = [];
   const palettes = new Map<number, Uint8ClampedArray>();
+  const paletteSnapshots = new Map<number, Uint8ClampedArray>();
   let activePaletteId = 0;
   const odsMap = new Map<number, RawOdsBuffer>();
 
@@ -71,6 +121,7 @@ export function parsePgsSup(buffer: ArrayBuffer): PgsCueFrame[] {
       // Epoch start (0x80) resets cached palettes/objects
       if (compState === 0x80) {
         palettes.clear();
+        paletteSnapshots.clear();
         odsMap.clear();
       }
 
@@ -109,6 +160,7 @@ export function parsePgsSup(buffer: ArrayBuffer): PgsCueFrame[] {
         palette[base + 3] = alpha;
         cur += 5;
       }
+      paletteSnapshots.delete(paletteId);
     } else if (segType === 0x15 && segSize >= 4) {
       // ODS: Object Definition Segment
       const objectId = view.getUint16(payloadStart, false);
@@ -137,28 +189,36 @@ export function parsePgsSup(buffer: ArrayBuffer): PgsCueFrame[] {
 
       if (compObjects.length > 0) {
         const palette = palettes.get(activePaletteId);
-        const bitmaps: PgsObjectBitmap[] = [];
+        const specs: LazyPgsObjectSpec[] = [];
         if (palette) {
           for (const co of compObjects) {
             const ods = odsMap.get(co.objectId);
             if (!ods || ods.width <= 0 || ods.height <= 0) continue;
-            const rgba = decodePgsRle(ods.rle, ods.width, ods.height, palette);
-            bitmaps.push({
+            specs.push({
               x: co.x,
               y: co.y,
               width: ods.width,
               height: ods.height,
-              rgba,
+              rle: ods.rle.slice(),
             });
           }
         }
-        if (bitmaps.length > 0) {
+        if (specs.length > 0 && palette) {
+          let snapshot = paletteSnapshots.get(activePaletteId);
+          if (!snapshot) {
+            snapshot = new Uint8ClampedArray(palette);
+            paletteSnapshots.set(activePaletteId, snapshot);
+          }
           frames.push({
             startSec: currentPtsSec,
             endSec: Number.POSITIVE_INFINITY,
             videoWidth,
             videoHeight,
-            objects: bitmaps,
+            objects: [],
+            lazyPgs: {
+              palette: snapshot,
+              specs,
+            },
           });
         }
       }

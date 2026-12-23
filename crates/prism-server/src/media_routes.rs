@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -13,9 +13,9 @@ use prism_core::models::{
 use prism_core::PrismError;
 use prism_media::{
     build_vobsub_bundle, convert_subtitle_to_webvtt, decide_playback, decode_subtitle_text,
-    ensure_extracted_fonts, ensure_extracted_subtitle, ensure_trickplay, find_companion_idx,
-    find_system_cjk_font, trickplay_sprite_path, ClientCapabilities, PlayMethod, PlaybackDecision,
-    TrickplayManifest,
+    ensure_extracted_fonts, ensure_trickplay, extract_subtitle_window, find_companion_idx,
+    find_system_cjk_font, slice_pgs_sup_window, subtitle_output_spec, trickplay_sprite_path,
+    ClientCapabilities, PlayMethod, PlaybackDecision, SubtitleExtractJob, TrickplayManifest,
 };
 use prism_metadata::providers::{search_bangumi, search_tmdb, ProviderConfig};
 use serde::{Deserialize, Serialize};
@@ -122,7 +122,7 @@ async fn plan_playback(
         }));
     }
 
-    let session_id = state
+    let started = state
         .transcoder
         .start_session(
             user.id.clone(),
@@ -136,9 +136,9 @@ async fn plan_playback(
 
     Ok(Json(PlaybackPlanResponse {
         play_method: decision.play_method,
-        stream_url: format!("/api/v1/hls/{session_id}/index.m3u8"),
-        session_id: Some(session_id),
-        start_offset_secs: start_offset,
+        stream_url: format!("/api/v1/hls/{}/index.m3u8", started.session_id),
+        session_id: Some(started.session_id),
+        start_offset_secs: started.start_offset_secs,
         decision,
     }))
 }
@@ -201,10 +201,14 @@ async fn stop_session(
 
 // ---------------- Subtitles & Fonts ----------------
 
+const HEADER_SUB_COMPLETE: HeaderName = HeaderName::from_static("x-prism-subtitle-complete");
+
 #[derive(Deserialize, Default)]
 struct SubtitleQuery {
     format: Option<String>,
     offset_ms: Option<i64>,
+    window_start: Option<f64>,
+    window_secs: Option<f64>,
 }
 
 async fn get_subtitle_content(
@@ -214,6 +218,111 @@ async fn get_subtitle_content(
     Query(query): Query<SubtitleQuery>,
 ) -> ApiResult<Response> {
     let (source_path, track, file_path) = state.db.get_subtitle_for_user(&user, &sub_id).await?;
+    let codec_lower = track.codec.to_lowercase();
+    let want_vtt = query
+        .format
+        .as_deref()
+        .map(|f| f.eq_ignore_ascii_case("vtt"))
+        .unwrap_or(false);
+
+    if track.source == "embedded" {
+        let stream_index = track.stream_index.ok_or_else(|| {
+            ApiError(PrismError::Internal(
+                "embedded subtitle missing stream_index".to_string(),
+            ))
+        })?;
+        let source_buf = PathBuf::from(&source_path);
+        let cache_dir = state.config.subtitles_dir().join(&track.media_item_id);
+        let (ext, _, _, ct) = subtitle_output_spec(&track.codec);
+        let cached_dest = cache_dir.join(format!("{}.{ext}", track.id));
+
+        // Fast-start time-window path: returns subtitles around the current playhead in <1s
+        // (slicing huge cached 30-50MB PGS files in RAM or fast-seeking uncached MKVs via -ss/-to)
+        // while kicking off single-pass background caching of all embedded tracks.
+        if let Some(raw_start) = query.window_start {
+            if !want_vtt && raw_start.is_finite() {
+                let w_start = raw_start.max(0.0);
+                let w_secs = query.window_secs.unwrap_or(240.0).clamp(30.0, 900.0);
+
+                if cached_dest.exists() {
+                    if ext == "sup" {
+                        let bytes = tokio::fs::read(&cached_dest).await.map_err(|_| {
+                            ApiError(PrismError::NotFound("subtitle file unavailable".to_string()))
+                        })?;
+                        if bytes.len() > 512 * 1024 {
+                            let sliced = slice_pgs_sup_window(&bytes, w_start, w_start + w_secs);
+                            let mut resp = sliced.into_response();
+                            resp.headers_mut()
+                                .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+                            resp.headers_mut().insert(
+                                CACHE_CONTROL,
+                                HeaderValue::from_static("private, max-age=3600"),
+                            );
+                            resp.headers_mut()
+                                .insert(HEADER_SUB_COMPLETE, HeaderValue::from_static("0"));
+                            return Ok(resp);
+                        }
+                    }
+                    // Small cached tracks (.ass, .vtt, small .sup) fall through to return complete file immediately
+                } else {
+                    // Kick off deduplicated single-pass full extraction in the background
+                    let bg_extractor = state.subtitles.clone();
+                    let bg_db = state.db.clone();
+                    let bg_item_id = track.media_item_id.clone();
+                    let bg_source = source_buf.clone();
+                    let bg_cache = cache_dir.clone();
+                    let bg_sub_id = track.id.clone();
+                    let bg_codec = track.codec.clone();
+                    tokio::spawn(async move {
+                        let jobs: Vec<SubtitleExtractJob> = bg_db
+                            .list_embedded_subtitles_for_item(&bg_item_id)
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|t| {
+                                Some(SubtitleExtractJob {
+                                    sub_id: t.id,
+                                    stream_index: t.stream_index?,
+                                    codec: t.codec,
+                                })
+                            })
+                            .collect();
+                        let _ = bg_extractor
+                            .ensure_extracted_all(
+                                &bg_item_id,
+                                &bg_source,
+                                &bg_cache,
+                                &jobs,
+                                &bg_sub_id,
+                                stream_index,
+                                &bg_codec,
+                            )
+                            .await;
+                    });
+
+                    // Serve fast-window slice immediately (~0.15-1.0s)
+                    if let Ok((window_bytes, win_ct)) = extract_subtitle_window(
+                        &source_buf,
+                        stream_index,
+                        &track.codec,
+                        w_start,
+                        w_secs,
+                    )
+                    .await
+                    {
+                        let mut resp = window_bytes.into_response();
+                        resp.headers_mut()
+                            .insert(CONTENT_TYPE, HeaderValue::from_static(win_ct));
+                        resp.headers_mut()
+                            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                        resp.headers_mut()
+                            .insert(HEADER_SUB_COMPLETE, HeaderValue::from_static("0"));
+                        return Ok(resp);
+                    }
+                }
+            }
+        }
+    }
 
     let (target_path, content_type) = if track.source == "embedded" {
         let stream_index = track.stream_index.ok_or_else(|| {
@@ -221,19 +330,37 @@ async fn get_subtitle_content(
                 "embedded subtitle missing stream_index".to_string(),
             ))
         })?;
-        ensure_extracted_subtitle(
-            &PathBuf::from(source_path),
-            &state.config.subtitles_dir().join(&track.media_item_id),
-            &track.id,
-            stream_index,
-            &track.codec,
-        )
-        .await?
+        let jobs: Vec<SubtitleExtractJob> = state
+            .db
+            .list_embedded_subtitles_for_item(&track.media_item_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|t| {
+                Some(SubtitleExtractJob {
+                    sub_id: t.id,
+                    stream_index: t.stream_index?,
+                    codec: t.codec,
+                })
+            })
+            .collect();
+        state
+            .subtitles
+            .ensure_extracted_all(
+                &track.media_item_id,
+                &PathBuf::from(source_path),
+                &state.config.subtitles_dir().join(&track.media_item_id),
+                &jobs,
+                &track.id,
+                stream_index,
+                &track.codec,
+            )
+            .await?
     } else {
         let p = PathBuf::from(file_path.ok_or_else(|| {
             ApiError(PrismError::NotFound("subtitle path missing".to_string()))
         })?);
-        let ct = match track.codec.to_lowercase().as_str() {
+        let ct = match codec_lower.as_str() {
             "sup" | "vobsub" | "dvd_subtitle" | "pgssub" | "hdmv_pgs_subtitle" => {
                 "application/octet-stream"
             }
@@ -247,7 +374,6 @@ async fn get_subtitle_content(
         .await
         .map_err(|_| ApiError(PrismError::NotFound("subtitle file unavailable".to_string())))?;
 
-    let codec_lower = track.codec.to_lowercase();
     let cache_control = if track.source == "external" {
         "private, no-cache"
     } else {
@@ -275,14 +401,11 @@ async fn get_subtitle_content(
         );
         resp.headers_mut()
             .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+        resp.headers_mut()
+            .insert(HEADER_SUB_COMPLETE, HeaderValue::from_static("1"));
         return Ok(resp);
     }
 
-    let want_vtt = query
-        .format
-        .as_deref()
-        .map(|f| f.eq_ignore_ascii_case("vtt"))
-        .unwrap_or(false);
     let is_bitmap_sub = matches!(
         codec_lower.as_str(),
         "sup" | "pgssub" | "hdmv_pgs_subtitle" | "dvd_subtitle"
@@ -300,6 +423,8 @@ async fn get_subtitle_content(
             );
             resp.headers_mut()
                 .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+            resp.headers_mut()
+                .insert(HEADER_SUB_COMPLETE, HeaderValue::from_static("1"));
             return Ok(resp);
         }
 
@@ -308,6 +433,8 @@ async fn get_subtitle_content(
             .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
         resp.headers_mut()
             .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+        resp.headers_mut()
+            .insert(HEADER_SUB_COMPLETE, HeaderValue::from_static("1"));
         return Ok(resp);
     }
 
@@ -316,6 +443,8 @@ async fn get_subtitle_content(
         .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    resp.headers_mut()
+        .insert(HEADER_SUB_COMPLETE, HeaderValue::from_static("1"));
     Ok(resp)
 }
 

@@ -12,7 +12,8 @@ pub use hw::{HardwareProfile, HwBackend, HwEncoderCapabilities};
 pub use probe::{extract_thumbnail, probe_media_file, ProbeResult};
 pub use subtitles::{
     build_vobsub_bundle, convert_subtitle_to_webvtt, decode_subtitle_text, ensure_extracted_fonts,
-    ensure_extracted_subtitle, find_companion_idx, find_system_cjk_font,
+    ensure_extracted_subtitle, extract_subtitle_window, find_companion_idx, find_system_cjk_font,
+    slice_pgs_sup_window, subtitle_output_spec, SubtitleExtractJob, SubtitleExtractor,
 };
-pub use transcode::TranscodeManager;
+pub use transcode::{StartedSession, TranscodeManager};
 pub use trickplay::{ensure_trickplay, trickplay_sprite_path, TrickplayManifest};

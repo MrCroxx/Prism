@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   createRootRoute,
@@ -6,8 +6,9 @@ import {
   createRouter,
   Link,
   Outlet,
+  useRouterState,
 } from "@tanstack/react-router";
-import { Activity, Loader2, LogOut, Settings, Users } from "lucide-react";
+import { Activity, ChevronUp, Loader2, LogOut, Search, Settings, Users, X } from "lucide-react";
 import { api } from "@/api/client";
 import type { JobRecord } from "@/api/types";
 import { JobRow } from "@/components/JobRow";
@@ -16,6 +17,7 @@ import { PrismLogo } from "@/components/PrismLogo";
 import { useI18n } from "@/i18n";
 import { AuthPage } from "@/pages/AuthPage";
 import { HomePage, type BrowseMode } from "@/pages/HomePage";
+import { useBrowseStore } from "@/stores/browseStore";
 
 const WatchPage = lazy(() =>
   import("@/pages/WatchPage").then((m) => ({ default: m.WatchPage }))
@@ -34,6 +36,22 @@ function AppShell() {
   const qc = useQueryClient();
   const [showSwitchLogin, setShowSwitchLogin] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
+  const mobileSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const isBrowseRoute = pathname === "/" || pathname.startsWith("/libraries/");
+  const { searchQuery, mobileSearchOpen, setSearchQuery, setMobileSearchOpen } = useBrowseStore();
+
+  useEffect(() => {
+    if (!isBrowseRoute && mobileSearchOpen) {
+      setMobileSearchOpen(false);
+    }
+  }, [isBrowseRoute, mobileSearchOpen, setMobileSearchOpen]);
+
+  useEffect(() => {
+    if (mobileSearchOpen && isBrowseRoute) {
+      mobileSearchInputRef.current?.focus();
+    }
+  }, [mobileSearchOpen, isBrowseRoute]);
 
   // Call `/auth/me` immediately to eliminate the serial auth-status -> me waterfall.
   // Only query `/auth/status` when unauthenticated to check whether first-time setup is needed.
@@ -128,6 +146,27 @@ function AppShell() {
           </Link>
 
           <div className="relative flex items-center gap-1.5 sm:gap-2">
+            {/* Collapsible Mobile Search Toggle (folded into the sticky top bar) */}
+            {isBrowseRoute && (
+              <button
+                type="button"
+                onClick={() => setMobileSearchOpen(!mobileSearchOpen)}
+                className={`relative flex h-8 w-8 items-center justify-center rounded-lg border transition sm:hidden ${
+                  mobileSearchOpen || searchQuery.trim().length > 0
+                    ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-200"
+                    : "border-zinc-700/80 bg-zinc-950/55 text-zinc-300 hover:border-zinc-600 hover:bg-zinc-800/80 hover:text-white"
+                }`}
+                title={t("common.search")}
+                aria-label={t("common.search")}
+                aria-expanded={mobileSearchOpen}
+              >
+                <Search className="h-3.5 w-3.5" />
+                {searchQuery.trim().length > 0 && !mobileSearchOpen && (
+                  <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-indigo-400" />
+                )}
+              </button>
+            )}
+
             {/* Live Background Queue Pill */}
             <button
               type="button"
@@ -224,6 +263,62 @@ function AppShell() {
             </button>
           </div>
         </div>
+
+        {/* Expandable Mobile Search Bar tucked at the very top inside the sticky header */}
+        {isBrowseRoute && mobileSearchOpen && (
+          <div className="border-t border-zinc-800/80 bg-zinc-900/95 px-4 py-2 sm:hidden">
+            <div className="mx-auto flex max-w-7xl items-center gap-2">
+              <div className="relative flex-1">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                <input
+                  ref={mobileSearchInputRef}
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setSearchQuery(next);
+                    if (next.trim() && window.scrollY > 180) {
+                      window.scrollTo({ top: 0, behavior: "smooth" });
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      setMobileSearchOpen(false);
+                    } else if (e.key === "Enter") {
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  placeholder={t("home.searchPlaceholder")}
+                  aria-label={t("common.search")}
+                  className="h-9 w-full rounded-lg border border-zinc-700/80 bg-zinc-950/90 pl-9 pr-8 text-[16px] leading-none text-white placeholder-zinc-500 outline-none focus:border-indigo-500"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery("");
+                      mobileSearchInputRef.current?.focus();
+                    }}
+                    className="absolute right-2 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                    aria-label={t("common.close")}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileSearchOpen(false)}
+                className="flex h-9 shrink-0 items-center gap-1 rounded-lg border border-zinc-700/80 bg-zinc-950/60 px-2.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                aria-label={t("home.collapseSearch")}
+                title={t("home.collapseSearch")}
+              >
+                <ChevronUp className="h-3.5 w-3.5" />
+                <span>{t("home.collapseSearch")}</span>
+              </button>
+            </div>
+          </div>
+        )}
       </header>
 
       <main className="mx-auto max-w-7xl px-4 py-6 safe-bottom">

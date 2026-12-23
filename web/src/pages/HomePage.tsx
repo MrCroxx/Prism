@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
   ArrowLeftRight,
+  ArrowUp,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -43,6 +44,7 @@ import {
 } from "@/components/MediaActionMenu";
 import { FolderCard, MediaCard, MediaListRow } from "@/components/MediaCard";
 import { useI18n } from "@/i18n";
+import { useBrowseStore } from "@/stores/browseStore";
 import { computeCollisionDiffs } from "@/utils/versionDiff";
 import { clearLocalProgress, saveLocalProgress } from "@/utils/watchProgress";
 
@@ -82,8 +84,10 @@ export function HomePage({
   const user = qc.getQueryData<User>(["me"]);
   const isAdmin = user?.role === "admin";
   const navigate = useNavigate();
-  const [filterInput, setFilterInput] = useState("");
+  const filterInput = useBrowseStore((s) => s.searchQuery);
+  const setFilterInput = useBrowseStore((s) => s.setSearchQuery);
   const deferredFilter = useDeferredValue(filterInput);
+  const [showScrollTop, setShowScrollTop] = useState(false);
   const [layout, setLayout] = useState<LayoutMode>("grid");
   const [treeOpen, setTreeOpen] = useState(false);
   const [sort, setSort] = useState<SortKey>(() => {
@@ -142,6 +146,16 @@ export function HomePage({
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
+  }, []);
+
+  useEffect(() => {
+    const onScroll = () => {
+      const next = window.scrollY > 280;
+      setShowScrollTop((prev) => (prev === next ? prev : next));
+    };
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
   }, []);
 
   const activeGroupId = group.trim();
@@ -879,14 +893,14 @@ export function HomePage({
 
             {/* Right Controls */}
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
+              <div className="relative hidden sm:block">
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
                 <input
                   type="search"
                   value={filterInput}
                   onChange={(e) => setFilterInput(e.target.value)}
                   placeholder={t("home.searchPlaceholder")}
-                  className="h-8 w-36 rounded-lg border border-zinc-700/80 bg-zinc-900/90 pl-8 pr-2.5 text-xs text-white placeholder-zinc-500 outline-none focus:w-52 focus:border-indigo-500 sm:w-44"
+                  className="h-8 w-44 rounded-lg border border-zinc-700/80 bg-zinc-900/90 pl-8 pr-2.5 text-xs text-white placeholder-zinc-500 outline-none focus:w-52 focus:border-indigo-500"
                 />
               </div>
 
@@ -1363,9 +1377,32 @@ export function HomePage({
         />
       )}
 
+      {/* Floating Back-to-Top Button (appears after scrolling down) */}
+      <button
+        type="button"
+        onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}
+        aria-label={t("home.backToTop")}
+        title={t("home.backToTop")}
+        style={{ bottom: "calc(1.25rem + env(safe-area-inset-bottom, 0px))" }}
+        className={`fixed right-4 z-30 flex h-11 w-11 items-center justify-center rounded-full border border-zinc-700/85 bg-zinc-900/90 text-zinc-100 shadow-xl shadow-black/70 ring-1 ring-white/10 backdrop-blur-md transition-all duration-200 hover:border-indigo-400/60 hover:bg-zinc-800 hover:text-white active:scale-95 sm:right-6 ${
+          showScrollTop
+            ? "translate-y-0 opacity-100"
+            : "pointer-events-none translate-y-3 opacity-0"
+        }`}
+      >
+        <ArrowUp className="h-4.5 w-4.5" />
+      </button>
+
       {/* Lightweight Toast */}
       {toastMsg && (
-        <div className="pointer-events-none fixed bottom-6 right-6 z-50 rounded-xl border border-zinc-800 bg-zinc-900/95 px-4 py-2.5 text-xs font-medium text-zinc-100 shadow-2xl backdrop-blur">
+        <div
+          style={{
+            bottom: showScrollTop
+              ? "calc(4.75rem + env(safe-area-inset-bottom, 0px))"
+              : "calc(1.5rem + env(safe-area-inset-bottom, 0px))",
+          }}
+          className="pointer-events-none fixed right-4 z-50 rounded-xl border border-zinc-800 bg-zinc-900/95 px-4 py-2.5 text-xs font-medium text-zinc-100 shadow-2xl backdrop-blur sm:right-6"
+        >
           {toastMsg}
         </div>
       )}
